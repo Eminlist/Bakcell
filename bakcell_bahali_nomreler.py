@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Bakcell nömrə skraperi
-3 ₼ və yuxarı bütün nömrələri ən bahadan ən ucuza doğru axıra kimi yığır
+Bakcell eSIM nömrə skraperi
+3 ₼ və yuxarı bütün eSIM nömrələrini ən bahadan ən ucuza doğru axıra kimi yığır
 və hər qiymət üçün ayrı JSON faylına (məsələn: nomrəler/1800.json, nomrəler/3.json) yazır.
 """
 
@@ -9,7 +9,6 @@ import base64
 import json
 import os
 import re
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -83,7 +82,7 @@ def click_category(page, name: str) -> bool:
         if btn.count() == 0:
             return False
         btn.click(timeout=5000)
-        page.wait_for_timeout(1200)
+        page.wait_for_timeout(1000)
         return True
     except Exception:
         return False
@@ -98,7 +97,7 @@ def click_show_more_all_the_way(page):
             if btn.count() == 0 or not btn.is_visible() or not btn.is_enabled():
                 break
             btn.click(timeout=5000)
-            page.wait_for_timeout(900)
+            page.wait_for_timeout(700)
             clicks += 1
         except Exception:
             break
@@ -135,6 +134,7 @@ def fetch_all_api_pages(page, captured_requests: list, found: dict):
 
         current_page = int(qs[page_param][0]) if qs[page_param] and qs[page_param][0].isdigit() else 0
         empty_streak = 0
+        print(f"  [API] {parsed.path} səhifələri çəkilir (başlanğıc: {current_page})...", flush=True)
 
         while True:
             qs[page_param] = [str(current_page)]
@@ -158,14 +158,17 @@ def fetch_all_api_pages(page, captured_requests: list, found: dict):
                 continue
 
             empty_streak = 0
+            before = len(found)
             parse_items(data, found)
+
+            if current_page % 10 == 0:
+                print(f"    səhifə {current_page} | +{len(found) - before} yeni | cəmi: {len(found)}", flush=True)
 
             total_pages = data.get("totalPages") or data.get("lastPage")
             if isinstance(total_pages, int) and current_page + 1 >= total_pages:
                 break
 
             current_page += 1
-            page.wait_for_timeout(120)
 
 
 def github_request(method: str, url: str, token: str, payload: Optional[dict] = None) -> Optional[dict]:
@@ -218,13 +221,15 @@ def push_to_github(grouped: dict, repo: str, token: str, branch: str, folder: st
             payload["sha"] = existing_sha
 
         github_request("PUT", api_url, token, payload=payload)
-        print(f"  ✓ {repo_path} ({len(numbers_list)} nömrə)")
+        print(f"  ✓ {repo_path} ({len(numbers_list)} nömrə)", flush=True)
 
 
 def main():
-    tab = os.getenv("TAB", "both")
-    tabs = ["esim", "sim"] if tab == "both" else [tab]
+    url = f"{BASE_URL}?tab=esim"
     found = {}
+    captured_requests = []
+
+    print(f"eSIM bölməsi yığılır: {url}", flush=True)
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
@@ -238,39 +243,33 @@ def main():
         )
         page = context.new_page()
 
-        for current_tab in tabs:
-            captured_requests = []
-            url = f"{BASE_URL}?tab={current_tab}"
-            print(f"Bölmə yığılır: {url}")
+        def handle_response(response):
+            try:
+                ct = response.headers.get("content-type", "")
+                if "application/json" not in ct:
+                    return
+                url_lower = response.url.lower()
+                if "msisdn" not in url_lower and "number" not in url_lower:
+                    return
+                captured_requests.append({
+                    "url": response.url,
+                    "headers": response.request.headers,
+                })
+                parse_items(response.json(), found)
+            except Exception:
+                pass
 
-            def handle_response(response):
-                try:
-                    ct = response.headers.get("content-type", "")
-                    if "application/json" not in ct:
-                        return
-                    url_lower = response.url.lower()
-                    if "msisdn" not in url_lower and "number" not in url_lower:
-                        return
-                    captured_requests.append({
-                        "url": response.url,
-                        "headers": response.request.headers,
-                    })
-                    parse_items(response.json(), found)
-                except Exception:
-                    pass
+        page.on("response", handle_response)
+        print("Səhifə açılır...", flush=True)
+        page.goto(url, wait_until="networkidle", timeout=60000)
+        page.wait_for_timeout(2000)
 
-            page.on("response", handle_response)
-            page.goto(url, wait_until="networkidle", timeout=60000)
-            page.wait_for_timeout(2500)
+        for cat in CATEGORIES:
+            if click_category(page, cat):
+                clicks = click_show_more_all_the_way(page)
+                print(f"  {cat}: +{clicks} klik (toplam: {len(found)})", flush=True)
 
-            for cat in CATEGORIES:
-                if click_category(page, cat):
-                    clicks = click_show_more_all_the_way(page)
-                    print(f"  {cat}: +{clicks} səhifə/klik (toplam: {len(found)})")
-
-            fetch_all_api_pages(page, captured_requests, found)
-            page.remove_listener("response", handle_response)
-
+        fetch_all_api_pages(page, captured_requests, found)
         browser.close()
 
     # Qiymətə görə qruplaşdır (ən bahadan ən ucuza)
@@ -284,14 +283,14 @@ def main():
         fname = price_filename(price)
         with open(os.path.join(LOCAL_DIR, fname), "w", encoding="utf-8") as f:
             json.dump(numbers_sorted, f, ensure_ascii=False, indent=2)
-        print(f"Lokal yazıldı: {fname} -> {len(numbers_sorted)} nömrə")
+        print(f"Lokal yazıldı: {fname} -> {len(numbers_sorted)} nömrə", flush=True)
 
     repo = os.getenv("GITHUB_REPO", "")
     token = os.getenv("GITHUB_TOKEN", "")
     branch = os.getenv("GITHUB_BRANCH", "main")
 
     if repo and token and grouped:
-        print(f"\nGitHub '{GITHUB_FOLDER}/' qovluğuna yazılır...")
+        print(f"\nGitHub '{GITHUB_FOLDER}/' qovluğuna yazılır...", flush=True)
         push_to_github(grouped, repo, token, branch, GITHUB_FOLDER)
 
 
