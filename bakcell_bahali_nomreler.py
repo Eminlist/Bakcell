@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-Bakcell eSIM Nömrə Skraperi (2 Ayrı Rejim: Sadəyə kimi və Yalnız Sadə)
+Bakcell eSIM Nömrə Skraperi (Tam Səhifələmə Fix: page=0,1,2,3...)
+- Platin daxil olmaqla bütün kateqoriyalarda page=1, 2, 3, 4... ardıcıllığı ilə axıra kimi çəkir.
 - MODE=premium : Platin, Qızıl, Titan, Gümüş, Bürünc, Xrom, Dəmir
 - MODE=sade    : Yalnız Sadə
-- MODE=all     : Hamısı
 """
 
 import base64
@@ -146,6 +146,8 @@ def fetch_all_pages_for_templates(page, captured_requests: list, found: dict):
         levels_str = ",".join(qs.get("levels", ["ALL"]))
         print(f"\n[API Tam Səhifə Çəkimi] levels={levels_str} | qs={dict(qs_no_page)}", flush=True)
 
+        # Bakcell API-də page=0 və page=1 eyni nəticə verə bilər, page=2 isə 2-ci səhifədir!
+        # Buna görə 0-dan başlayırıq, amma təkrar səhifə yoxlamasını yalnız page >= 2 olduqda tətbiq edirik.
         page_num = 0
         seen_signatures = set()
         empty_pages = 0
@@ -180,18 +182,23 @@ def fetch_all_pages_for_templates(page, captured_requests: list, found: dict):
                 f"{x.get('prefix','')}-{x.get('msisdn','')}-{x.get('price','')}"
                 for x in items if isinstance(x, dict)
             )
-            if sig in seen_signatures:
+            if page_num >= 2 and sig in seen_signatures:
                 print(f"    page={page_num}: təkrar səhifə — sona çatıldı.", flush=True)
                 break
             seen_signatures.add(sig)
 
+            before = len(found)
             parse_items(data, found)
+            added = len(found) - before
 
-            if page_num > 0 and page_num % 200 == 0:
-                print(f"    irəliləyiş: page={page_num} | cəmi unikal nömrə: {len(found)}", flush=True)
+            if page_num <= 10 or page_num % 100 == 0:
+                print(
+                    f"    page={page_num}: gələn={len(items)}, yeni={added}, cəmi={len(found)}",
+                    flush=True,
+                )
 
             total_pages = meta.get("totalPages") or meta.get("lastPage")
-            if isinstance(total_pages, int) and page_num + 1 >= total_pages:
+            if isinstance(total_pages, int) and page_num >= total_pages:
                 print(f"    page={page_num}: totalPages ({total_pages}) tamamlandı.", flush=True)
                 break
 
