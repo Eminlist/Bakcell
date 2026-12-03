@@ -2,18 +2,24 @@
 """
 Bakcell eSIM number scraper.
 
-Output: Number/<Category>.json, each file is a list of {"number": "055 335 24 50", "price": 50}.
-Every run fully replaces the files of the selected categories, so numbers that are
-no longer on the site disappear. If the 6 hour GitHub limit is near, progress is saved
-and the workflow restarts itself and continues (RESUME=true).
+Output (folder Number/), files hold only numbers, the price is in the file name:
+  Platinum_1800.json, Gold_400.json, Silver_125.json, Silver_300.json, ...  -> premium
+  Simple/1.json, Simple/2.json, ...  -> "Sadə" numbers (3 AZN), <=300 000 numbers per file
+  Dublikat.json  -> numbers found in two categories (cheapest one is kept)
+Every run fully replaces the files of the selected categories, so numbers that are no
+longer on the site disappear. Progress is stored in state/ so a run that nears the 6 hour
+GitHub limit can stop and the workflow restarts itself (RESUME=true).
 """
 
 import base64
+import hashlib
+from array import array
 import concurrent.futures as cf
 import gzip
 import json
 import os
 import re
+import shutil
 import time
 import urllib.error
 import urllib.parse
@@ -25,17 +31,22 @@ from playwright.sync_api import sync_playwright
 MIN_PRICE = float(os.getenv("MIN_PRICE", "3"))
 MAX_PAGES = int(os.getenv("MAX_PAGES_PER_TEMPLATE", "1000"))
 OUT_DIR = os.getenv("OUT_DIR", "Number")
-STATE_FILE = os.getenv("STATE_FILE", "state/scrape_state.json")
+STATE_DIR = os.getenv("STATE_DIR", "state")
+SIMPLE_CHUNK = int(os.getenv("SIMPLE_CHUNK", "300000"))
+SIMPLE_PRICE = 3
 MODE = os.getenv("MODE", "premium").strip().lower()
 RESUME = os.getenv("RESUME", "false").strip().lower() == "true"
-WORKERS = max(1, int(os.getenv("WORKERS", "5")))
+WORKERS = max(1, int(os.getenv("WORKERS", "6")))
 MAX_RUNTIME = int(os.getenv("MAX_RUNTIME_MIN", "330")) * 60
+CHECKPOINT_PAGES = 2000
 BASE_URL = "https://bakcell.com/number-sale"
 API_URL = "https://esim.bakcell.com/api/number-discovery/stock/msisdn/level/organization"
 PAGE_SIZE = 50
 DUP_FILE = "Dublikat.json"
 START = time.time()
 
+ENGLISH = {"Platin": "Platinum", "Qızıl": "Gold", "Titan": "Titanium", "Gümüş": "Silver",
+           "Bürünc": "Bronze", "Xrom": "Chrome", "Dəmir": "Iron", "Sadə": "Simple"}
 # Order = priority when the same number shows up in two categories at an equal price.
 CATEGORY_LEVELS = {
     "Platin": "1,7",
@@ -232,13 +243,7 @@ def scrape_category(page, cat: str, tpl) -> dict:
     return found
 
 
-def write_json_local(path: str, obj) -> None:
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(obj, f, ensure_ascii=False, indent=1)
-
-
-def github_request(method: str, url: str, token: str, payload: Optional[dict] = None) -> Optional[dict]:
+def github_request(method: str, url: str, token: str, payload: Optional[dict] = None):
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",
@@ -250,69 +255,130 @@ def github_request(method: str, url: str, token: str, payload: Optional[dict] = 
         headers["Content-Type"] = "application/json"
         body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            text = resp.read().decode("utf-8")
-            return json.loads(text) if text else {}
-    except urllib.error.HTTPError as e:
-        if e.code == 404 and method == "GET":
-            return None
-        raise RuntimeError(f"GitHub API xətası ({e.code}): {e.read().decode('utf-8', errors='replace')}") from e
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(req, timeout=180) as resp:
+                text = resp.read().decode("utf-8")
+                return json.loads(text) if text else {}
+        except urllib.error.HTTPError as e:
+            if e.code == 404 and method == "GET":
+                return None
+            if e.code in (500, 502, 503, 504) and attempt < 3:
+                time.sleep(5 * (attempt + 1))
+                continue
+            raise RuntimeError(f"GitHub API xətası ({e.code}): {e.read().decode('utf-8', errors='replace')}") from e
+        except (urllib.error.URLError, TimeoutError):
+            if attempt == 3:
+                raise
+            time.sleep(5 * (attempt + 1))
 
 
-class Repo:
-    """Tiny GitHub contents-API helper. Does nothing when repo/token are not set."""
+def git_blob_sha(text: str) -> str:
+    data = text.encode("utf-8")
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+class Output:
+    """Writes a folder locally and (when repo/token are set) to GitHub. Unchanged files are skipped."""
 
     def __init__(self):
         self.repo = os.getenv("GITHUB_REPO", "")
         self.token = os.getenv("GITHUB_TOKEN", "")
         self.branch = os.getenv("GITHUB_BRANCH", "main")
-        self.enabled = bool(self.repo and self.token)
+        self.remote = bool(self.repo and self.token)
 
     def _url(self, path: str) -> str:
         return f"https://api.github.com/repos/{self.repo}/contents/{urllib.parse.quote(path)}"
 
-    def _sha(self, path: str) -> Optional[str]:
-        meta = github_request("GET", f"{self._url(path)}?ref={urllib.parse.quote(self.branch)}", self.token)
-        return meta.get("sha") if isinstance(meta, dict) else None
-
-    def put(self, path: str, obj, message: str) -> None:
-        if not self.enabled:
-            return
-        content = base64.b64encode(json.dumps(obj, ensure_ascii=False, indent=1).encode("utf-8")).decode("ascii")
-        body = {"message": message, "content": content, "branch": self.branch}
-        sha = self._sha(path)
-        if sha:
-            body["sha"] = sha
-        github_request("PUT", self._url(path), self.token, body)
-
-    def delete(self, path: str, message: str) -> None:
-        if not self.enabled:
-            return
-        sha = self._sha(path)
-        if sha:
-            github_request("DELETE", self._url(path), self.token,
-                           {"message": message, "sha": sha, "branch": self.branch})
-
-    def list_names(self, folder: str) -> list[str]:
-        if not self.enabled:
-            return []
+    def _listing(self, folder: str) -> dict:
         entries = github_request("GET", f"{self._url(folder)}?ref={urllib.parse.quote(self.branch)}", self.token)
-        return [e["name"] for e in entries if isinstance(e, dict)] if isinstance(entries, list) else []
+        if not isinstance(entries, list):
+            return {}
+        return {e["name"]: e["sha"] for e in entries if e.get("type") == "file"}
+
+    def sync_folder(self, folder: str, files: dict, purge) -> None:
+        """files: {name: text}. purge(name) -> True if an existing file not in `files` must be deleted."""
+        os.makedirs(folder, exist_ok=True)
+        for name, text in files.items():
+            with open(os.path.join(folder, name), "w", encoding="utf-8") as f:
+                f.write(text)
+        for name in os.listdir(folder):
+            if name.endswith(".json") and name not in files and purge(name):
+                os.remove(os.path.join(folder, name))
+        if not self.remote:
+            return
+        existing = self._listing(folder)
+        for name, text in files.items():
+            if existing.get(name) == git_blob_sha(text):
+                continue
+            body = {
+                "message": f"Sync {folder}/{name}",
+                "content": base64.b64encode(text.encode("utf-8")).decode("ascii"),
+                "branch": self.branch,
+            }
+            if name in existing:
+                body["sha"] = existing[name]
+            github_request("PUT", self._url(f"{folder}/{name}"), self.token, body)
+        for name, sha in existing.items():
+            if name.endswith(".json") and name not in files and purge(name):
+                github_request("DELETE", self._url(f"{folder}/{name}"), self.token,
+                               {"message": f"Remove stale {folder}/{name}", "sha": sha, "branch": self.branch})
+                print(f"  ✗ köhnə fayl silindi: {folder}/{name}", flush=True)
 
 
-def load_state() -> dict:
-    if RESUME and os.path.exists(STATE_FILE):
+PREMIUM_NAME = re.compile(r"^(%s)_[0-9.]+\.json$" % "|".join(v for k, v in ENGLISH.items() if k != "Sadə"))
+
+
+def num_to_int(number: str) -> int:
+    return int(number.replace(" ", ""))
+
+
+def int_to_num(i: int) -> str:
+    d = f"{i:09d}"
+    return f"0{d[0:2]} {d[2:5]} {d[5:7]} {d[7:9]}"
+
+
+# ---------------------------------------------------------------- state ---------
+def state_path(name: str) -> str:
+    return os.path.join(STATE_DIR, name)
+
+
+def save_state(st: dict, simple: dict) -> None:
+    os.makedirs(STATE_DIR, exist_ok=True)
+    for key, fname in (("nums", "simple_nums.bin"), ("prices", "simple_prices.bin")):
+        with open(state_path(fname), "wb") as f:
+            simple[key].tofile(f)
+    tmp = state_path("progress.json.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(st, f, ensure_ascii=False)
+    os.replace(tmp, state_path("progress.json"))
+
+
+def load_state() -> tuple[dict, dict]:
+    st = {"mode": MODE, "min_price": MIN_PRICE, "done": {}, "simple_next": 0}
+    simple = {"nums": array("I"), "prices": array("I")}
+    path = state_path("progress.json")
+    if RESUME and os.path.exists(path):
         try:
-            with open(STATE_FILE, encoding="utf-8") as f:
-                st = json.load(f)
-            if st.get("mode") == MODE and st.get("min_price") == MIN_PRICE:
-                print(f"Davam edilir: hazır kateqoriyalar = {list(st.get('done', {}))}", flush=True)
-                return st
+            with open(path, encoding="utf-8") as f:
+                old = json.load(f)
+            if old.get("mode") == MODE and old.get("min_price") == MIN_PRICE:
+                st = old
+                for key, fname in (("nums", "simple_nums.bin"), ("prices", "simple_prices.bin")):
+                    p = state_path(fname)
+                    if os.path.exists(p):
+                        with open(p, "rb") as f:
+                            simple[key].frombytes(f.read())
+                if len(simple["nums"]) != len(simple["prices"]):
+                    raise ValueError("state arrays mismatch")
+                print(f"Davam edilir: hazır = {list(st['done'])}, Sadə səhifə = {st['simple_next']}, "
+                      f"Sadə nömrə = {len(simple['nums'])}", flush=True)
+                return st, simple
             print("State fərqli rejim/qiymət üçündür — sıfırdan başlanır.", flush=True)
-        except (OSError, ValueError):
-            pass
-    return {"mode": MODE, "min_price": MIN_PRICE, "done": {}}
+        except (OSError, ValueError) as e:
+            print(f"State oxunmadı ({e}) — sıfırdan başlanır.", flush=True)
+    return {"mode": MODE, "min_price": MIN_PRICE, "done": {}, "simple_next": 0}, \
+        {"nums": array("I"), "prices": array("I")}
 
 
 def set_output(key: str, value: str) -> None:
@@ -322,68 +388,150 @@ def set_output(key: str, value: str) -> None:
             f.write(f"{key}={value}\n")
 
 
-def finalize(done: dict, categories: list[str], repo: Repo) -> None:
-    """Cross-category dedupe (keep cheapest), write Number/<Category>.json + Dublikat.json, drop stale files."""
-    best: dict = {}
-    seen: dict = {}
-    for cat in categories:  # priority order
-        for number, price in done[cat].items():
-            seen.setdefault(number, []).append((cat, price))
-            if number not in best or price < best[number][0]:
-                best[number] = (price, cat)
+# ------------------------------------------------------------- "Sadə" scrape ----
+def fetch_window(page, tpl, pages: list) -> dict:
+    """Fetch many pages: parallel first, failures retried through the browser (with pauses)."""
+    results = {}
+    if WORKERS > 1:
+        with cf.ThreadPoolExecutor(max_workers=WORKERS) as pool:
+            for n, data in zip(pages, pool.map(lambda x: fetch_http(tpl, x), pages)):
+                results[n] = data
+    for n in pages:
+        if results.get(n) is None:
+            for attempt in range(5):
+                try:
+                    results[n] = fetch_pw(page, tpl, n)
+                    break
+                except RuntimeError:
+                    if attempt == 4:
+                        raise
+                    print(f"   page={n} alınmadı, 30 san gözlənilir...", flush=True)
+                    time.sleep(30)
+    return results
 
+
+def scrape_simple(page, tpl, st: dict, simple: dict) -> bool:
+    """Returns True when finished, False when stopped because of the time limit."""
+    data0 = fetch_pw(page, tpl, 0)
+    _, pag = extract_list_and_pagination(data0)
+    total = pag.get("total_page")
+    if not isinstance(total, int):
+        raise RuntimeError("Sadə: total_page tapılmadı")
+    print(f"   Sadə: total≈{pag.get('total', '?')} | total_page={total}", flush=True)
+
+    def add(data):
+        tmp: dict = {}
+        parse_items(data, tmp)
+        for number, price in tmp.items():
+            simple["nums"].append(num_to_int(number))
+            simple["prices"].append(int(round(price * 100)))
+
+    if st["simple_next"] == 0:
+        add(data0)
+        st["simple_next"] = 1
+    window = WORKERS * 25
+    last_ckpt = st["simple_next"]
+    while st["simple_next"] < total:
+        n = st["simple_next"]
+        if time.time() - START > MAX_RUNTIME:
+            save_state(st, simple)
+            return False
+        pages = list(range(n, min(n + window, total)))
+        results = fetch_window(page, tpl, pages)
+        for p in pages:
+            add(results[p])
+        st["simple_next"] = pages[-1] + 1
+        if st["simple_next"] - last_ckpt >= CHECKPOINT_PAGES:
+            save_state(st, simple)
+            last_ckpt = st["simple_next"]
+            elapsed = (time.time() - START) / 60
+            print(f"   Sadə: page={st['simple_next']}/{total} | nömrə={len(simple['nums'])} | {elapsed:.0f} dəq", flush=True)
+    return True
+
+
+def simple_by_price(simple: dict) -> dict:
+    """{price: set(int)}; a number found at two prices stays at the cheaper one."""
+    groups: dict = {}
+    for n, p in zip(simple["nums"], simple["prices"]):
+        groups.setdefault(p / 100, set()).add(n)
+    seen: set = set()
+    for price in sorted(groups):
+        groups[price] -= seen
+        seen |= groups[price]
+    return groups
+
+
+# ----------------------------------------------------------------- output -------
+def finalize(done: dict, prem_cats: list, groups: Optional[dict], out: Output) -> None:
+    """Writes Number/ files. groups=None -> only premium (early publish); the Simple folder is untouched."""
+    files: dict = {}
     dups = []
-    for number, where in sorted(seen.items()):
-        if len(where) > 1:
-            price, kept = best[number]
-            prices = [p for _, p in where]
-            dups.append({
-                "number": number,
-                "kept": kept,
-                "price": clean_price(price),
-                "also": [{"category": c, "price": clean_price(p)} for c, p in where if c != kept],
-                "diff": clean_price(max(prices) - min(prices)),
-            })
-    write_json_local(os.path.join(OUT_DIR, DUP_FILE), dups)
-    repo.put(f"{OUT_DIR}/{DUP_FILE}", dups, f"Sync {OUT_DIR}/{DUP_FILE} ({len(dups)} duplicates)")
-    print(f"  ✓ {DUP_FILE} → {len(dups)} təkrar nömrə", flush=True)
-
-    print(f"\n{'='*50}\nCəmi unikal nömrə (≥ {MIN_PRICE:g}): {len(best)}\n{'='*50}", flush=True)
-    for cat in categories:
-        rows = sorted(
-            ({"number": n, "price": clean_price(p)} for n, (p, c) in best.items() if c == cat),
-            key=lambda r: (-r["price"], r["number"]),
+    if prem_cats:
+        best: dict = {}
+        seen: dict = {}
+        for cat in prem_cats:  # priority order
+            for number, price in done.get(cat, {}).items():
+                seen.setdefault(number, []).append((ENGLISH[cat], price))
+                if number not in best or price < best[number][0]:
+                    best[number] = (price, ENGLISH[cat])
+        for price, nums in (groups or {}).items():
+            for number in list(best):
+                if num_to_int(number) in nums:
+                    seen[number].append(("Simple", price))
+                    if price < best[number][0]:
+                        best[number] = (price, "Simple")
+        for number, where in sorted(seen.items()):
+            if len(where) > 1:
+                price, kept = best[number]
+                prices = [p for _, p in where]
+                dups.append({
+                    "number": number, "kept": kept, "price": clean_price(price),
+                    "also": [{"category": c, "price": clean_price(p)} for c, p in where if c != kept],
+                    "diff": clean_price(max(prices) - min(prices)),
+                })
+        by_file: dict = {}
+        for number, (price, cat) in best.items():
+            if cat != "Simple":
+                by_file.setdefault(f"{cat}_{clean_price(price)}.json", []).append(number)
+        for name, nums in by_file.items():
+            files[name] = json.dumps(sorted(nums), ensure_ascii=False, indent=1)
+        files[DUP_FILE] = json.dumps(dups, ensure_ascii=False, indent=1)
+        print(f"\n  Premium fayllar: {len(by_file)} | təkrar nömrə: {len(dups)}", flush=True)
+        for name in sorted(by_file):
+            print(f"    {name} → {len(by_file[name])}", flush=True)
+        out.sync_folder(
+            OUT_DIR, files,
+            purge=lambda n: bool(PREMIUM_NAME.match(n)) or n != DUP_FILE,  # also drops legacy files
         )
-        write_json_local(os.path.join(OUT_DIR, f"{cat}.json"), rows)
-        repo.put(f"{OUT_DIR}/{cat}.json", rows, f"Sync {OUT_DIR}/{cat}.json ({len(rows)} numbers)")
-        print(f"  ✓ {cat}.json → {len(rows)} nömrə", flush=True)
 
-    known = {f"{c}.json" for c in CATEGORY_LEVELS} | {DUP_FILE}
-    if os.path.isdir(OUT_DIR):
-        for name in os.listdir(OUT_DIR):
-            if name.endswith(".json") and name not in known:
-                os.remove(os.path.join(OUT_DIR, name))
-    for name in repo.list_names(OUT_DIR):
-        if name.endswith(".json") and name not in known:
-            repo.delete(f"{OUT_DIR}/{name}", f"Remove stale {OUT_DIR}/{name}")
-            print(f"  ✗ köhnə fayl silindi: {name}", flush=True)
-
-    if os.path.exists(STATE_FILE):
-        os.remove(STATE_FILE)
-    repo.delete(STATE_FILE, "Remove finished scrape state")
+    if groups is not None:
+        sfiles: dict = {}
+        for price, nums in sorted(groups.items()):
+            ordered = sorted(nums)
+            prefix = "" if price == SIMPLE_PRICE else f"{clean_price(price)}_"
+            for k in range(0, len(ordered), SIMPLE_CHUNK):
+                chunk = [int_to_num(i) for i in ordered[k:k + SIMPLE_CHUNK]]
+                sfiles[f"{prefix}{k // SIMPLE_CHUNK + 1}.json"] = json.dumps(chunk, ensure_ascii=False, separators=(",", ":"))
+        total = sum(len(g) for g in groups.values())
+        print(f"\n  Sadə: {total} nömrə → {len(sfiles)} fayl", flush=True)
+        out.sync_folder(os.path.join(OUT_DIR, "Simple"), sfiles, purge=lambda n: True)
 
 
 def main():
     categories = get_target_categories(MODE)
-    levels_wanted = {CATEGORY_LEVELS[c]: c for c in categories}
-    repo = Repo()
-    state = load_state()
-    done: dict = state["done"]
-    todo = [c for c in categories if c not in done]
-
+    prem_cats = [c for c in categories if c != "Sadə"]
+    do_simple = "Sadə" in categories
+    out = Output()
+    st, simple = load_state()
+    done: dict = st["done"]
+    todo = [c for c in prem_cats if c not in done]
+    simple_todo = do_simple and (st["simple_next"] == 0 or st.get("simple_total") is None
+                                 or st["simple_next"] < st["simple_total"])
     print(f"Rejim: {MODE} | Kateqoriyalar: {', '.join(categories)} | paralel: {WORKERS}", flush=True)
 
-    if todo:
+    finished_simple = not do_simple
+    if todo or simple_todo:
+        want = {CATEGORY_LEVELS[c]: c for c in (todo + (["Sadə"] if simple_todo else []))}
         captured = []
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True)
@@ -406,28 +554,39 @@ def main():
             print("\nSəhifə açılır...", flush=True)
             page.goto(f"{BASE_URL}?tab=esim", wait_until="networkidle", timeout=60000)
             page.wait_for_timeout(2000)
-            for cat in todo:
+            for cat in want.values():
                 print(f"  {'✓' if click_category(page, cat) else '✗'} {cat}", flush=True)
+            templates = build_templates(captured, want)
 
-            templates = build_templates(captured, {lv: c for lv, c in levels_wanted.items() if c in todo})
-
-            for i, cat in enumerate(todo):
+            for cat in todo:
                 t0 = time.time()
                 print(f"\n→ {cat}", flush=True)
                 done[cat] = scrape_category(page, cat, templates[cat])
                 print(f"   {cat}: {len(done[cat])} nömrə ({time.time() - t0:.0f} san)", flush=True)
-                write_json_local(STATE_FILE, state)
-                repo.put(STATE_FILE, state, f"Save scrape progress ({cat})")
-                if i < len(todo) - 1 and time.time() - START > MAX_RUNTIME:
-                    print("\n6 saatlıq limit yaxınlaşır — irəliləyiş saxlanıldı, workflow davam edəcək.", flush=True)
-                    set_output("incomplete", "true")
-                    browser.close()
-                    return
+                save_state(st, simple)
+
+            if todo and do_simple:
+                finalize(done, prem_cats, None, out)  # publish premium early
+
+            if simple_todo:
+                print("\n→ Sadə", flush=True)
+                finished_simple = scrape_simple(page, templates["Sadə"], st, simple)
+                if finished_simple:
+                    st["simple_total"] = st["simple_next"]
+                    save_state(st, simple)
             browser.close()
 
-    if not any(done[c] for c in categories):
-        raise SystemExit("XƏTA: heç bir nömrə tapılmadı. Saytdan/API-dən xəta ola bilər — heç nə silinmədi.")
-    finalize(done, categories, repo)
+    if not finished_simple:
+        print("\n6 saatlıq limit yaxınlaşır — irəliləyiş saxlanıldı, workflow davam edəcək.", flush=True)
+        set_output("incomplete", "true")
+        return
+
+    groups = simple_by_price(simple) if do_simple else None
+    count = sum(len(v) for v in done.values()) + (sum(len(g) for g in groups.values()) if groups else 0)
+    if count == 0 or (do_simple and not groups):
+        raise SystemExit("XƏTA: nömrə tapılmadı. Saytdan/API-dən xəta ola bilər — heç nə silinmədi.")
+    finalize(done, prem_cats, groups, out)
+    shutil.rmtree(STATE_DIR, ignore_errors=True)
     set_output("incomplete", "false")
 
 
