@@ -2,16 +2,7 @@
   "price_azn": 300,
   "currency": "AZN",
   "tab": "esim",
-  "updated_at": "2026-12-03 16:00:01",
-  "count": 1,
-  "numbers": [
-    {
-      "number": "005 534 33 344",
-      "price": 300,
-      "level": "Silver",
-      "prefix": "55",
-      "msisdn": "3433344",
-      "found_at": "2026-12-03 16:00:01"
-    }
-  ]
+  "updated_at": "2026-12-03 16:15:49",
+  "count": 0,
+  "numbers": []
 }
