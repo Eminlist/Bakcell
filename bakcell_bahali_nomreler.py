@@ -52,11 +52,9 @@ def get_target_levels(mode: str) -> set[str]:
 
 def format_number(prefix: str, msisdn: str) -> str:
     full = f"{prefix}{msisdn}".replace(" ", "")
-    digits = re.sub(r"\D", "", full)
+    digits = re.sub(r"\D", "", full).lstrip("0")
     if len(digits) == 9:
         return f"0{digits[0:2]} {digits[2:5]} {digits[5:7]} {digits[7:9]}"
-    if len(digits) == 10:
-        return f"0{digits[0:2]} {digits[2:5]} {digits[5:7]} {digits[7:10]}"
     return f"0{digits[:2]} {digits[2:]}"
 
 
