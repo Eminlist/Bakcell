@@ -2,19 +2,6 @@ name: Bakcell Nömrə Skraper
 
 on:
   workflow_dispatch:
-    inputs:
-      min_price:
-        description: 'Minimum qiymət (₼)'
-        required: true
-        default: '3'
-      tab:
-        description: 'esim, sim və ya both (hər ikisi)'
-        required: false
-        default: 'both'
-      max_show_more:
-        description: 'Hər kateqoriyada maksimum klik limiti'
-        required: false
-        default: '500'
 
 permissions:
   contents: write
@@ -22,7 +9,7 @@ permissions:
 jobs:
   scrape:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 360
 
     steps:
       - name: Checkout
@@ -43,15 +30,4 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPO: ${{ github.repository }}
           GITHUB_BRANCH: ${{ github.ref_name }}
-        run: |
-          python bakcell_bahali_nomreler.py \
-            --min-price "${{ github.event.inputs.min_price }}" \
-            --tab "${{ github.event.inputs.tab || 'both' }}" \
-            --max-show-more "${{ github.event.inputs.max_show_more || '500' }}"
-
-      - name: Upload result artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: nomreler-json
-          path: nomrəler/*.json
-          retention-days: 14
+        run: python bakcell_bahali_nomreler.py
