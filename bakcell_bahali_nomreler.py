@@ -1,9 +1,6 @@
 #!/usr/bin/env python3
 """
-Bakcell eSIM Nömrə Skraperi (Tam və Kəsilməmiş Versiya)
-- MODE=premium : Platin, Qızıl, Titan, Gümüş, Bürünc, Xrom, Dəmir
-- MODE=sade    : Yalnız Sadə
-- Yalnız 055 və 099 prefikslərində >= 3 ₼ nömrələri qiymətə uyğun nomrəler/<qiymət>.json faylına yazır.
+Bakcell eSIM Nömrə Skraperi (pagination metadata dəstəkli)
 """
 
 import base64
@@ -17,6 +14,7 @@ from typing import Optional
 from playwright.sync_api import sync_playwright
 
 MIN_PRICE = float(os.getenv("MIN_PRICE", "3"))
+MAX_PAGES_PER_TEMPLATE = int(os.getenv("MAX_PAGES_PER_TEMPLATE", "100"))
 LOCAL_DIR = os.getenv("LOCAL_DIR", "nomrəler")
 GITHUB_FOLDER = os.getenv("GITHUB_FOLDER", "nomrəler")
 MODE = os.getenv("MODE", "premium").strip().lower()
@@ -50,7 +48,7 @@ def price_filename(price: float) -> str:
     return f"{price:g}.json"
 
 
-def extract_list_and_meta(data) -> tuple[list, dict]:
+def extract_list_and_pagination(data) -> tuple[list, dict]:
     if not isinstance(data, dict):
         return [], {}
     items = data.get("data")
@@ -61,14 +59,13 @@ def extract_list_and_meta(data) -> tuple[list, dict]:
     if not isinstance(items, list):
         items = []
 
-    meta = data.get("metadata")
-    if not isinstance(meta, dict):
-        meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
-    return items, meta
+    meta = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+    pagination = meta.get("pagination") if isinstance(meta.get("pagination"), dict) else meta
+    return items, pagination
 
 
 def parse_items(data, found: dict) -> int:
-    items, _ = extract_list_and_meta(data)
+    items, _ = extract_list_and_pagination(data)
     added = 0
     for item in items:
         if not isinstance(item, dict):
@@ -111,7 +108,7 @@ def click_category(page, name: str) -> bool:
             return False
         btn.scroll_into_view_if_needed(timeout=4000)
         btn.click(timeout=5000)
-        page.wait_for_timeout(1500)
+        page.wait_for_timeout(1200)
         return True
     except Exception:
         return False
@@ -152,7 +149,7 @@ def fetch_all_pages_for_templates(page, captured_requests: list, found: dict):
             general_templates.append(entry)
 
     ordered_templates = specific_templates + general_templates
-    print(f"\n[API] {len(ordered_templates)} şablon yoxlanılır...", flush=True)
+    print(f"\n[API] {len(ordered_templates)} şablon yoxlanılır (max_pages={MAX_PAGES_PER_TEMPLATE or 'limitsiz'})...", flush=True)
 
     for parsed, base_qs, page_param, headers in ordered_templates:
         qs = {k: list(v) for k, v in base_qs.items()}
@@ -164,6 +161,10 @@ def fetch_all_pages_for_templates(page, captured_requests: list, found: dict):
         empty_streak = 0
 
         while True:
+            if MAX_PAGES_PER_TEMPLATE > 0 and page_num >= MAX_PAGES_PER_TEMPLATE:
+                print(f"   page={page_num}: MAX_PAGES_PER_TEMPLATE ({MAX_PAGES_PER_TEMPLATE}) limitinə çatıldı.", flush=True)
+                break
+
             qs[page_param] = [str(page_num)]
             target_url = urllib.parse.urlunparse(
                 parsed._replace(query=urllib.parse.urlencode(qs, doseq=True))
@@ -179,11 +180,11 @@ def fetch_all_pages_for_templates(page, captured_requests: list, found: dict):
                 print(f"   page={page_num}: xəta {e}", flush=True)
                 break
 
-            items, meta = extract_list_and_meta(data)
+            items, pagination = extract_list_and_pagination(data)
             if not items:
                 empty_streak += 1
-                print(f"   page={page_num}: items=0 (streak={empty_streak}) | meta={meta}", flush=True)
                 if empty_streak >= 2:
+                    print(f"   page={page_num}: boş səhifə — şablon bitdi.", flush=True)
                     break
                 page_num += 1
                 continue
@@ -194,7 +195,7 @@ def fetch_all_pages_for_templates(page, captured_requests: list, found: dict):
                 for x in items if isinstance(x, dict)
             )
             if page_num >= 2 and all(n in seen_page_items for n in current_page_nums if n != "-"):
-                print(f"   page={page_num}: təkrar səhifə | meta={meta}", flush=True)
+                print(f"   page={page_num}: təkrar səhifə — şablon bitdi.", flush=True)
                 break
 
             for n in current_page_nums:
@@ -204,11 +205,17 @@ def fetch_all_pages_for_templates(page, captured_requests: list, found: dict):
             before = len(found)
             parse_items(data, found)
             added = len(found) - before
-            sample_prices = [x.get("price") for x in items[:3] if isinstance(x, dict)]
-            print(
-                f"   page={page_num}: items={len(items)}, yeni={added}, cəmi={len(found)}, qiymətlər={sample_prices}, meta={meta}",
-                flush=True,
-            )
+
+            if page_num % 25 == 0 or added > 0:
+                total_p = pagination.get("total_page", "?")
+                print(
+                    f"   page={page_num}/{total_p}: items={len(items)}, yeni={added}, cəmi={len(found)}",
+                    flush=True,
+                )
+
+            if pagination.get("has_next") is False:
+                print(f"   page={page_num}: has_next=False — şablon bitdi.", flush=True)
+                break
 
             page_num += 1
 
