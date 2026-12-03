@@ -6,7 +6,7 @@ on:
       min_price:
         description: 'Minimum qiymət (₼) — maksimum limitsizdir'
         required: true
-        default: '80'
+        default: '3'
       tab:
         description: 'esim və ya sim'
         required: false
@@ -14,12 +14,15 @@ on:
       max_show_more:
         description: 'Hər kateqoriyada "Daha çox" basma sayı'
         required: false
-        default: '5'
+        default: '25'
+
+permissions:
+  contents: write
 
 jobs:
   scrape:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
 
     steps:
       - name: Checkout
@@ -35,28 +38,30 @@ jobs:
           pip install playwright
           playwright install chromium --with-deps
 
-      - name: Run scraper
+      - name: Run scraper & push JSON files to nomrəler/
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPO: ${{ github.repository }}
+          GITHUB_BRANCH: ${{ github.ref_name }}
         run: |
           python bakcell_bahali_nomreler.py \
             --min-price "${{ github.event.inputs.min_price }}" \
             --tab "${{ github.event.inputs.tab || 'esim' }}" \
-            --max-show-more "${{ github.event.inputs.max_show_more || '5' }}"
+            --max-show-more "${{ github.event.inputs.max_show_more || '25' }}"
 
-      - name: Upload result
+      - name: Upload result artifact
         uses: actions/upload-artifact@v4
         with:
-          name: bahali-nomreler
-          path: bahali_nomreler.txt
+          name: nomreler-json
+          path: nomrəler/*.json
           retention-days: 14
 
       - name: Show summary
         if: always()
         run: |
-          if [ -f bahali_nomreler.txt ]; then
-            echo "=== Nəticə ==="
-            head -20 bahali_nomreler.txt
-            echo "..."
-            tail -10 bahali_nomreler.txt
+          if [ -d "nomrəler" ]; then
+            echo "=== Yaradılan JSON faylları ==="
+            ls -lh nomrəler/
           else
-            echo "Nəticə faylı yaranmadı"
+            echo "nomrəler qovluğu yaranmadı"
           fi
