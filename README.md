@@ -18,4 +18,6 @@ MIN_PRICE=80 MODE=premium python bakcell_bahali_nomreler.py
 2. **Rejim** və **Minimum qiymət** seç (məs: 80, 150, 500) — **maksimum limitsizdir**
 3. Bitəndən sonra **Artifacts** → `bahali-nomreler` yüklə
 
-Nəticə `nomrəler/<qiymət>.json` fayllarına yazılır və repoya push olunur.
+Nəticə `nomrəler/premium/` və `nomrəler/sade/` qovluqlarındakı `<qiymət>.json` fayllarına yazılır və repoya push olunur.
+
+Hər run seçilmiş rejimin qovluğunu **tam əvəz edir**: saytda olmayan nömrələr və boş qalan qiymət faylları silinir. Saytdan 0 nömrə gələrsə (xəta ehtimalı), heç nə silinmir və run xəta ilə dayanır.
