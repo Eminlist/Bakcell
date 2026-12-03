@@ -1,0 +1,37 @@
+# Dependencies & Locks (Massive token wasters)
+node_modules/
+package-lock.json
+yarn.lock
+pnpm-lock.yaml
+bun.lockb
+
+# Build & Cache outputs
+.next/
+dist/
+build/
+out/
+.vercel/
+.cache/
+coverage/
+
+# Media, Fonts & Static Assets
+public/images/
+public/videos/
+public/fonts/
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.svg
+*.ico
+*.webp
+*.mp4
+*.woff
+*.woff2
+*.ttf
+
+# Logs, Env & OS files
+*.log
+.env*
+.DS_Store
+.git/
