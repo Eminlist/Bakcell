@@ -2,6 +2,15 @@ name: Bakcell Nömrə Skraper
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Rejim: premium (Sadəyə kimi hamısı) və ya sade (yalnız Sadə)'
+        type: choice
+        required: true
+        default: 'premium'
+        options:
+          - premium
+          - sade
 
 permissions:
   contents: write
@@ -25,8 +34,9 @@ jobs:
           pip install playwright
           playwright install chromium --with-deps
 
-      - name: Run full scraper
+      - name: Run scraper
         env:
+          MODE: ${{ github.event.inputs.mode }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPO: ${{ github.repository }}
           GITHUB_BRANCH: ${{ github.ref_name }}
