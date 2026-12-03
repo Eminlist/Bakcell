@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """
-Bakcell eSIM Nömrə Skraperi (pagination metadata dəstəkli)
+Bakcell eSIM Nömrə Skraperi
+- MODE=premium : Platin, Qızıl, Titan, Gümüş, Bürünc, Xrom, Dəmir (Sadə atılır)
+- MODE=sade    : Yalnız Sadə
 """
 
 import base64
@@ -14,7 +16,7 @@ from typing import Optional
 from playwright.sync_api import sync_playwright
 
 MIN_PRICE = float(os.getenv("MIN_PRICE", "3"))
-MAX_PAGES_PER_TEMPLATE = int(os.getenv("MAX_PAGES_PER_TEMPLATE", "100"))
+MAX_PAGES_PER_TEMPLATE = int(os.getenv("MAX_PAGES_PER_TEMPLATE", "0"))
 LOCAL_DIR = os.getenv("LOCAL_DIR", "nomrəler")
 GITHUB_FOLDER = os.getenv("GITHUB_FOLDER", "nomrəler")
 MODE = os.getenv("MODE", "premium").strip().lower()
@@ -22,6 +24,7 @@ BASE_URL = "https://bakcell.com/number-sale"
 
 PREMIUM_CATEGORIES = ["Platin", "Qızıl", "Titan", "Gümüş", "Bürünc", "Xrom", "Dəmir"]
 SADE_CATEGORIES = ["Sadə"]
+SADE_LEVEL_CODES = {"16", "17"}
 
 
 def get_target_categories(mode: str) -> list[str]:
@@ -114,7 +117,13 @@ def click_category(page, name: str) -> bool:
         return False
 
 
-def fetch_all_pages_for_templates(page, captured_requests: list, found: dict):
+def is_sade_level_template(qs: dict) -> bool:
+    raw_levels = ",".join(qs.get("levels", []))
+    codes = {c.strip() for c in raw_levels.split(",") if c.strip()}
+    return bool(codes) and codes.issubset(SADE_LEVEL_CODES)
+
+
+def fetch_all_pages_for_templates(page, captured_requests: list, found: dict, mode: str):
     seen_templates = set()
     specific_templates = []
     general_templates = []
@@ -126,6 +135,9 @@ def fetch_all_pages_for_templates(page, captured_requests: list, found: dict):
 
         parsed = urllib.parse.urlparse(raw_url)
         qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+
+        if mode == "premium" and is_sade_level_template(qs):
+            continue
 
         page_param = None
         for candidate in ["page", "pageNumber", "pageNo", "p", "pageIndex"]:
@@ -149,7 +161,7 @@ def fetch_all_pages_for_templates(page, captured_requests: list, found: dict):
             general_templates.append(entry)
 
     ordered_templates = specific_templates + general_templates
-    print(f"\n[API] {len(ordered_templates)} şablon yoxlanılır (max_pages={MAX_PAGES_PER_TEMPLATE or 'limitsiz'})...", flush=True)
+    print(f"\n[API] {len(ordered_templates)} şablon yoxlanılır...", flush=True)
 
     for parsed, base_qs, page_param, headers in ordered_templates:
         qs = {k: list(v) for k, v in base_qs.items()}
@@ -159,10 +171,10 @@ def fetch_all_pages_for_templates(page, captured_requests: list, found: dict):
         page_num = 0
         seen_page_items = set()
         empty_streak = 0
+        no_new_streak = 0
 
         while True:
             if MAX_PAGES_PER_TEMPLATE > 0 and page_num >= MAX_PAGES_PER_TEMPLATE:
-                print(f"   page={page_num}: MAX_PAGES_PER_TEMPLATE ({MAX_PAGES_PER_TEMPLATE}) limitinə çatıldı.", flush=True)
                 break
 
             qs[page_param] = [str(page_num)]
@@ -173,18 +185,15 @@ def fetch_all_pages_for_templates(page, captured_requests: list, found: dict):
             try:
                 resp = page.context.request.get(target_url, headers=headers, timeout=25000)
                 if not resp.ok:
-                    print(f"   page={page_num}: HTTP {resp.status}", flush=True)
                     break
                 data = resp.json()
-            except Exception as e:
-                print(f"   page={page_num}: xəta {e}", flush=True)
+            except Exception:
                 break
 
             items, pagination = extract_list_and_pagination(data)
             if not items:
                 empty_streak += 1
                 if empty_streak >= 2:
-                    print(f"   page={page_num}: boş səhifə — şablon bitdi.", flush=True)
                     break
                 page_num += 1
                 continue
@@ -195,7 +204,6 @@ def fetch_all_pages_for_templates(page, captured_requests: list, found: dict):
                 for x in items if isinstance(x, dict)
             )
             if page_num >= 2 and all(n in seen_page_items for n in current_page_nums if n != "-"):
-                print(f"   page={page_num}: təkrar səhifə — şablon bitdi.", flush=True)
                 break
 
             for n in current_page_nums:
@@ -206,15 +214,23 @@ def fetch_all_pages_for_templates(page, captured_requests: list, found: dict):
             parse_items(data, found)
             added = len(found) - before
 
+            if added == 0 and page_num >= 2:
+                no_new_streak += 1
+            else:
+                no_new_streak = 0
+
             if page_num % 25 == 0 or added > 0:
-                total_p = pagination.get("total_page", "?")
                 print(
-                    f"   page={page_num}/{total_p}: items={len(items)}, yeni={added}, cəmi={len(found)}",
+                    f"   page={page_num}: items={len(items)}, yeni={added}, cəmi={len(found)}",
                     flush=True,
                 )
 
+            # Ardıcıl 10 səhifədə heç bir yeni unikal nömrə gəlmirsə dayan
+            if no_new_streak >= 10:
+                print(f"   page={page_num}: yeni nömrə bitdi — şablon tamamlandı.", flush=True)
+                break
+
             if pagination.get("has_next") is False:
-                print(f"   page={page_num}: has_next=False — şablon bitdi.", flush=True)
                 break
 
             page_num += 1
@@ -362,7 +378,7 @@ def main():
             if click_category(page, cat):
                 print(f"  Kateqoriya tutuldu: {cat} (hazırkı unikal: {len(found)})", flush=True)
 
-        fetch_all_pages_for_templates(page, captured_requests, found)
+        fetch_all_pages_for_templates(page, captured_requests, found, MODE)
         browser.close()
 
     grouped = {}
