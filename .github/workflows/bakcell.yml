@@ -58,6 +58,14 @@ jobs:
         if: steps.pw-cache.outputs.cache-hit == 'true'
         run: playwright install-deps chromium
 
+      - name: Restore progress (resume)
+        if: github.event.inputs.resume == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: state
+          key: scrape-state-${{ github.event.inputs.mode }}-${{ github.event.inputs.min_price }}-none
+          restore-keys: scrape-state-${{ github.event.inputs.mode }}-${{ github.event.inputs.min_price }}-
+
       - name: Run scraper
         id: scrape
         env:
@@ -67,10 +75,14 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPO: ${{ github.repository }}
           GITHUB_BRANCH: ${{ github.ref_name }}
-          # İstəsən buradan da tənzimləyə bilərsən:
-          # MAX_PAGES_PER_TEMPLATE: "300"
-          # MAX_TOTAL_ITEMS: "8000"
         run: python bakcell.py
+
+      - name: Save progress
+        if: always() && hashFiles('state/**') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: state
+          key: scrape-state-${{ github.event.inputs.mode }}-${{ github.event.inputs.min_price }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Restart to continue (6 hour limit)
         if: steps.scrape.outputs.incomplete == 'true'
