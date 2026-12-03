@@ -1,11 +1,11 @@
 name: Bakcell Nömrə Skraper
 
 on:
-  workflow_dispatch:   # yalnız əl ilə işə salınır
+  workflow_dispatch:
     inputs:
       min_price:
-        description: 'Minimum qiymət (₼)'
-        required: false
+        description: 'Minimum qiymət (₼) — maksimum limitsizdir'
+        required: true
         default: '80'
       tab:
         description: 'esim və ya sim'
@@ -38,9 +38,9 @@ jobs:
       - name: Run scraper
         run: |
           python bakcell_bahali_nomreler.py \
-            --min-price ${{ github.event.inputs.min_price || '80' }} \
-            --tab ${{ github.event.inputs.tab || 'esim' }} \
-            --max-show-more ${{ github.event.inputs.max_show_more || '5' }}
+            --min-price "${{ github.event.inputs.min_price }}" \
+            --tab "${{ github.event.inputs.tab || 'esim' }}" \
+            --max-show-more "${{ github.event.inputs.max_show_more || '5' }}"
 
       - name: Upload result
         uses: actions/upload-artifact@v4
