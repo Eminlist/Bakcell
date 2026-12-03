@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Bakcell eSIM Nömrə Skraperi (düzəldilmiş, tam siyahı)
+Bakcell eSIM Nömrə Skraperi - Final stabil versiya
 """
 
 import base64
@@ -14,15 +14,14 @@ from typing import Optional
 from playwright.sync_api import sync_playwright
 
 MIN_PRICE = float(os.getenv("MIN_PRICE", "3"))
-MAX_PAGES_PER_TEMPLATE = int(os.getenv("MAX_PAGES_PER_TEMPLATE", "200"))
-MAX_TOTAL_ITEMS = int(os.getenv("MAX_TOTAL_ITEMS", "5000"))  # bundan böyük şablonlar atılır
+MAX_PAGES_PER_TEMPLATE = int(os.getenv("MAX_PAGES_PER_TEMPLATE", "300"))
+MAX_TOTAL_ITEMS = int(os.getenv("MAX_TOTAL_ITEMS", "20000"))  # Bürünc üçün 8k+ rahat keçir
 LOCAL_DIR = os.getenv("LOCAL_DIR", "nomrəler")
 GITHUB_FOLDER = os.getenv("GITHUB_FOLDER", "nomrəler")
 MODE = os.getenv("MODE", "premium").strip().lower()
 BASE_URL = "https://bakcell.com/number-sale"
-PAGE_SIZE = 50  # 12-dən böyük tuturuq
+PAGE_SIZE = 50
 
-# UI-dakı kateqoriyalar → API levels
 CATEGORY_LEVELS = {
     "Platin": "1,7",
     "Qızıl": "2,8",
@@ -120,6 +119,7 @@ def parse_items(data, found: dict) -> int:
 
 def click_category(page, name: str) -> bool:
     try:
+        btn:
         btn = page.locator(f"button:has-text('{name}'), [role='tab']:has-text('{name}')").first
         if btn.count() == 0:
             btn = page.get_by_role("button", name=name).first
@@ -127,7 +127,7 @@ def click_category(page, name: str) -> bool:
             return False
         btn.scroll_into_view_if_needed(timeout=4000)
         btn.click(timeout=5000)
-        page.wait_for_timeout(1500)
+        page.wait_for_timeout(1400)
         return True
     except Exception:
         return False
@@ -156,12 +156,11 @@ def fetch_all_pages_for_templates(page, captured_requests: list, found: dict, ta
         levels_list = qs.get("levels", [])
         levels_str = ",".join(v.strip() for v in levels_list if v.strip()) if levels_list else ""
 
-        # Yalnız hədəf levels-ləri saxla
-        if levels_str and levels_str not in target_levels:
+        # Boş levels (ALL) və hədəfdə olmayanları at
+        if not levels_str or levels_str not in target_levels:
             continue
 
         qs_no_page = {k: v for k, v in qs.items() if k != page_param}
-        # size-ı böyüdürük
         qs_no_page["size"] = [str(PAGE_SIZE)]
 
         template_key = (parsed.netloc, parsed.path, json.dumps(qs_no_page, sort_keys=True))
@@ -171,15 +170,14 @@ def fetch_all_pages_for_templates(page, captured_requests: list, found: dict, ta
 
         templates.append((parsed, qs_no_page, page_param, req_info["headers"], levels_str))
 
-    # Əgər heç bir uyğun şablon tapılmadısa, birbaşa target levels ilə yarat
-    if not templates and target_levels:
-        print("[API] Capture-dan uyğun şablon gəlmədi, birbaşa levels ilə sorğu qurulur...", flush=True)
-        base_parsed = urllib.parse.urlparse(
-            "https://esim.bakcell.com/api/number-discovery/stock/msisdn/level/organization"
-        )
-        for lv in sorted(target_levels):
+    # Capture-dan gəlməyənləri də əlavə et (təhlükəsizlik üçün)
+    existing_levels = {t[4] for t in templates}
+    for lv in sorted(target_levels):
+        if lv not in existing_levels:
+            base_parsed = urllib.parse.urlparse(
+                "https://esim.bakcell.com/api/number-discovery/stock/msisdn/level/organization"
+            )
             qs = {
-                "page": ["0"],
                 "size": [str(PAGE_SIZE)],
                 "number": ["*******"],
                 "levels": [lv],
@@ -187,21 +185,21 @@ def fetch_all_pages_for_templates(page, captured_requests: list, found: dict, ta
                 "msisdnType": ["E_SIM"],
             }
             templates.append((base_parsed, qs, "page", {}, lv))
+            print(f"  + Əlavə şablon yaradıldı: levels={lv}", flush=True)
 
-    print(f"\n[API] {len(templates)} uyğun şablon yoxlanılır (max_pages={MAX_PAGES_PER_TEMPLATE})...", flush=True)
+    print(f"\n[API] {len(templates)} uyğun şablon yoxlanılır...", flush=True)
 
     for parsed, base_qs, page_param, headers, levels_str in templates:
         qs = {k: list(v) for k, v in base_qs.items()}
-        print(f"\n→ Şablon: levels={levels_str or 'ALL'}", flush=True)
+        print(f"\n→ Şablon: levels={levels_str}", flush=True)
 
         page_num = 0
         seen_page_items = set()
         empty_streak = 0
-        total_items_hint = None
 
         while True:
             if MAX_PAGES_PER_TEMPLATE > 0 and page_num >= MAX_PAGES_PER_TEMPLATE:
-                print(f"   page={page_num}: MAX_PAGES_PER_TEMPLATE limitinə çatıldı.", flush=True)
+                print(f"   page={page_num}: MAX_PAGES limitinə çatıldı.", flush=True)
                 break
 
             qs[page_param] = [str(page_num)]
@@ -210,45 +208,44 @@ def fetch_all_pages_for_templates(page, captured_requests: list, found: dict, ta
             )
 
             try:
-                resp = page.context.request.get(target_url, headers=headers or None, timeout=30000)
+                resp = page.context.request.get(target_url, headers=headers or None, timeout=35000)
                 if not resp.ok:
                     print(f"   page={page_num}: HTTP {resp.status}", flush=True)
                     break
                 data = resp.json()
             except Exception as e:
-                print(f"   page={page_num}: xəta {e}", flush=True)
+                print(f"   page={page_num}: xəta → {e}", flush=True)
                 break
 
             items, pagination = extract_list_and_pagination(data)
 
-            # İlk səhifədə total-a bax, çox böyükdürsə at
+            # İlk səhifədə total yoxla
             if page_num == 0:
-                total_items_hint = pagination.get("total") or pagination.get("total_page", 0) * PAGE_SIZE
-                if total_items_hint and total_items_hint > MAX_TOTAL_ITEMS:
-                    print(
-                        f"   page=0: total≈{total_items_hint} > {MAX_TOTAL_ITEMS} → bu şablon atılır (Sadə və ya çox böyük).",
-                        flush=True,
-                    )
+                total_hint = pagination.get("total")
+                if total_hint and total_hint > MAX_TOTAL_ITEMS:
+                    print(f"   page=0: total={total_hint} > {MAX_TOTAL_ITEMS} → atılır.", flush=True)
                     break
+                print(f"   total≈{total_hint or '?'} | total_page={pagination.get('total_page', '?')}", flush=True)
 
             if not items:
                 empty_streak += 1
                 if empty_streak >= 2:
-                    print(f"   page={page_num}: boş səhifə — şablon bitdi.", flush=True)
+                    print(f"   page={page_num}: boş — bitdi.", flush=True)
                     break
                 page_num += 1
                 continue
 
             empty_streak = 0
-            current_page_nums = tuple(
+
+            current_ids = tuple(
                 f"{x.get('prefix','')}-{x.get('msisdn','')}"
                 for x in items if isinstance(x, dict)
             )
-            if page_num >= 2 and all(n in seen_page_items for n in current_page_nums if n != "-"):
-                print(f"   page={page_num}: təkrar səhifə — şablon bitdi.", flush=True)
+            if page_num >= 2 and current_ids and all(n in seen_page_items for n in current_ids if n != "-"):
+                print(f"   page={page_num}: təkrar səhifə — bitdi.", flush=True)
                 break
 
-            for n in current_page_nums:
+            for n in current_ids:
                 if n != "-":
                     seen_page_items.add(n)
 
@@ -256,15 +253,15 @@ def fetch_all_pages_for_templates(page, captured_requests: list, found: dict, ta
             parse_items(data, found)
             added = len(found) - before
 
-            total_p = pagination.get("total_page", "?")
-            if page_num % 10 == 0 or added > 0 or page_num < 3:
+            if page_num % 5 == 0 or added > 0 or page_num < 3:
                 print(
-                    f"   page={page_num}/{total_p}: items={len(items)}, yeni={added}, cəmi={len(found)}",
+                    f"   page={page_num}/{pagination.get('total_page', '?')}: "
+                    f"items={len(items)}, yeni={added}, cəmi={len(found)}",
                     flush=True,
                 )
 
             if pagination.get("has_next") is False:
-                print(f"   page={page_num}: has_next=False — şablon bitdi.", flush=True)
+                print(f"   page={page_num}: has_next=False — bitdi.", flush=True)
                 break
 
             page_num += 1
@@ -284,7 +281,7 @@ def github_request(method: str, url: str, token: str, payload: Optional[dict] = 
 
     req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=25) as resp:
+        with urllib.request.urlopen(req, timeout=30) as resp:
             body = resp.read().decode("utf-8")
             return json.loads(body) if body else {}
     except urllib.error.HTTPError as e:
@@ -313,13 +310,13 @@ def sync_local_and_github(grouped: dict, repo: str, token: str, branch: str, fol
         fname = price_filename(price)
         with open(os.path.join(LOCAL_DIR, fname), "w", encoding="utf-8") as f:
             json.dump(nums, f, ensure_ascii=False, indent=2)
-        print(f"Lokal yazıldı: {fname} -> {len(nums)} nömrə", flush=True)
+        print(f"Lokal yazıldı: {fname} → {len(nums)} nömrə", flush=True)
 
     if not (repo and token):
         return
 
     clean_folder = folder.strip("/")
-    print(f"\nGitHub '{clean_folder}/' bazası yenilənir...", flush=True)
+    print(f"\nGitHub '{clean_folder}/' yenilənir...", flush=True)
 
     folder_url = f"https://api.github.com/repos/{repo}/contents/{urllib.parse.quote(clean_folder)}?ref={urllib.parse.quote(branch)}"
     remote_entries = github_request("GET", folder_url, token)
@@ -373,9 +370,10 @@ def main():
     found = {}
     captured_requests = []
 
-    print(f"Rejim: {MODE} | Kateqoriyalar: {', '.join(categories)}", flush=True)
+    print(f"Rejim: {MODE}", flush=True)
+    print(f"Kateqoriyalar: {', '.join(categories)}", flush=True)
     print(f"Hədəf levels: {sorted(target_levels)}", flush=True)
-    print(f"eSIM bazası yığılır: {url}", flush=True)
+    print(f"MAX_TOTAL_ITEMS = {MAX_TOTAL_ITEMS}", flush=True)
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
@@ -394,14 +392,12 @@ def main():
                 ct = response.headers.get("content-type", "")
                 if "application/json" not in ct:
                     return
-                url_lower = response.url.lower()
-                if "msisdn" not in url_lower and "number" not in url_lower:
+                if "msisdn" not in response.url.lower():
                     return
                 captured_requests.append({
                     "url": response.url,
                     "headers": dict(response.request.headers),
                 })
-                # İlk capture zamanı da parse et (sürət üçün)
                 try:
                     parse_items(response.json(), found)
                 except Exception:
@@ -410,15 +406,15 @@ def main():
                 pass
 
         page.on("response", handle_response)
-        print("Səhifə açılır...", flush=True)
+        print("\nSəhifə açılır...", flush=True)
         page.goto(url, wait_until="networkidle", timeout=60000)
-        page.wait_for_timeout(2500)
+        page.wait_for_timeout(2000)
 
         for cat in categories:
             if click_category(page, cat):
-                print(f"  Kateqoriya tutuldu: {cat} (hazırkı unikal: {len(found)})", flush=True)
+                print(f"  ✓ {cat} (unikal: {len(found)})", flush=True)
             else:
-                print(f"  Kateqoriya tapılmadı: {cat}", flush=True)
+                print(f"  ✗ {cat} tapılmadı", flush=True)
 
         fetch_all_pages_for_templates(page, captured_requests, found, target_levels)
         browser.close()
@@ -427,9 +423,11 @@ def main():
     for number, price in found.items():
         grouped.setdefault(price, []).append(number)
 
-    print(f"\nCəmi unikal nömrə (≥ {MIN_PRICE:g} ₼): {len(found)}", flush=True)
-    for price in sorted(grouped.keys(), reverse=True)[:15]:
-        print(f"  {price:g} ₼ → {len(grouped[price])} nömrə", flush=True)
+    print(f"\n{'='*50}", flush=True)
+    print(f"Cəmi unikal nömrə (≥ {MIN_PRICE:g} ₼): {len(found)}", flush=True)
+    print(f"{'='*50}", flush=True)
+    for price in sorted(grouped.keys(), reverse=True):
+        print(f"  {price:>6g} ₼ → {len(grouped[price]):4d} nömrə", flush=True)
 
     sync_local_and_github(
         grouped=grouped,
