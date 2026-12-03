@@ -15,7 +15,7 @@ from playwright.sync_api import sync_playwright
 
 MIN_PRICE = float(os.getenv("MIN_PRICE", "3"))
 MAX_PAGES_PER_TEMPLATE = int(os.getenv("MAX_PAGES_PER_TEMPLATE", "300"))
-MAX_TOTAL_ITEMS = int(os.getenv("MAX_TOTAL_ITEMS", "20000"))
+MAX_TOTAL_ITEMS = int(os.getenv("MAX_TOTAL_ITEMS", "0"))
 LOCAL_DIR = os.getenv("LOCAL_DIR", "nomrəler")
 GITHUB_FOLDER = os.getenv("GITHUB_FOLDER", "nomrəler")
 MODE = os.getenv("MODE", "premium").strip().lower()
@@ -218,7 +218,7 @@ def fetch_all_pages_for_templates(page, captured_requests: list, found: dict, ta
 
             if page_num == 0:
                 total_hint = pagination.get("total")
-                if total_hint and total_hint > MAX_TOTAL_ITEMS:
+                if MAX_TOTAL_ITEMS > 0 and total_hint and total_hint > MAX_TOTAL_ITEMS:
                     print(f"   page=0: total={total_hint} > {MAX_TOTAL_ITEMS} → atılır.", flush=True)
                     break
                 print(f"   total≈{total_hint or '?'} | total_page={pagination.get('total_page', '?')}", flush=True)
@@ -287,12 +287,29 @@ def github_request(method: str, url: str, token: str, payload: Optional[dict] = 
         raise RuntimeError(f"GitHub API xətası ({e.code}): {err_body}") from e
 
 
+def merge_existing(grouped: dict) -> None:
+    """Partial modes (premium/sade) keep the other mode's saved numbers."""
+    for name in os.listdir(LOCAL_DIR):
+        if not name.endswith(".json"):
+            continue
+        try:
+            price = float(name[:-5])
+            with open(os.path.join(LOCAL_DIR, name), encoding="utf-8") as fh:
+                old = json.load(fh)
+        except (ValueError, OSError):
+            continue
+        grouped[price] = sorted(set(grouped.get(price, [])) | {format_number("", n) for n in old})
+
+
 def sync_local_and_github(grouped: dict, repo: str, token: str, branch: str, folder: str):
     os.makedirs(LOCAL_DIR, exist_ok=True)
+    full_run = MODE == "all"
+    if not full_run:
+        merge_existing(grouped)
     active_filenames = {price_filename(p) for p, nums in grouped.items() if nums}
 
     for existing_name in os.listdir(LOCAL_DIR):
-        if existing_name.endswith(".json") and existing_name not in active_filenames:
+        if full_run and existing_name.endswith(".json") and existing_name not in active_filenames:
             try:
                 os.remove(os.path.join(LOCAL_DIR, existing_name))
                 print(f"Lokal silindi: {existing_name}", flush=True)
@@ -321,7 +338,7 @@ def sync_local_and_github(grouped: dict, repo: str, token: str, branch: str, fol
         for entry in remote_entries:
             r_name = entry.get("name", "")
             r_sha = entry.get("sha")
-            if r_name.endswith(".json") and r_name not in active_filenames and r_sha:
+            if full_run and r_name.endswith(".json") and r_name not in active_filenames and r_sha:
                 r_path = f"{clean_folder}/{r_name}" if clean_folder else r_name
                 del_url = f"https://api.github.com/repos/{repo}/contents/{urllib.parse.quote(r_path)}"
                 github_request(
@@ -394,6 +411,10 @@ def main():
                     "url": response.url,
                     "headers": dict(response.request.headers),
                 })
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(response.url).query)
+                lv = ",".join(v.strip() for v in qs.get("levels", []) if v.strip())
+                if lv not in target_levels:
+                    return
                 try:
                     parse_items(response.json(), found)
                 except Exception:
