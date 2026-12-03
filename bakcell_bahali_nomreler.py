@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-Bakcell eSIM Tam Baza Sinxronizatoru (Yalnız 055 və 099 prefiksləri)
-- Saytdakı aktual eSIM nömrələrini (≥ MIN_PRICE) 055 və 099 üzrə tam yığır.
-- Hər qiymət üçün nomrəler/<qiymət>.json faylını yeniləyir.
-- Saytda artıq olmayan nömrələri silir; boş qalan qiymət fayllarını ləğv edir.
+Bakcell eSIM Nömrə Skraperi (2 Ayrı Rejim: Sadəyə kimi və Yalnız Sadə)
+- MODE=premium : Platin, Qızıl, Titan, Gümüş, Bürünc, Xrom, Dəmir
+- MODE=sade    : Yalnız Sadə
+- MODE=all     : Hamısı
 """
 
 import base64
@@ -19,10 +19,19 @@ from playwright.sync_api import sync_playwright
 MIN_PRICE = float(os.getenv("MIN_PRICE", "3"))
 LOCAL_DIR = os.getenv("LOCAL_DIR", "nomrəler")
 GITHUB_FOLDER = os.getenv("GITHUB_FOLDER", "nomrəler")
+MODE = os.getenv("MODE", "premium").strip().lower()
 BASE_URL = "https://bakcell.com/number-sale"
 
-CATEGORIES = ["Platin", "Qızıl", "Titan", "Gümüş", "Bürünc", "Xrom", "Dəmir", "Sadə"]
-PREFIXES = ["", "055", "099"]
+PREMIUM_CATEGORIES = ["Platin", "Qızıl", "Titan", "Gümüş", "Bürünc", "Xrom", "Dəmir"]
+SADE_CATEGORIES = ["Sadə"]
+
+
+def get_target_categories(mode: str) -> list[str]:
+    if mode == "sade":
+        return SADE_CATEGORIES
+    if mode == "all":
+        return PREMIUM_CATEGORIES + SADE_CATEGORIES
+    return PREMIUM_CATEGORIES
 
 
 def format_number(prefix: str, msisdn: str) -> str:
@@ -83,6 +92,9 @@ def parse_items(data, found: dict) -> int:
         if not prefix.startswith("0"):
             prefix = "0" + prefix
 
+        if not (prefix.startswith("055") or prefix.startswith("099")):
+            continue
+
         formatted = format_number(prefix, msisdn)
         if formatted not in found or price > found[formatted]:
             found[formatted] = price
@@ -92,114 +104,98 @@ def parse_items(data, found: dict) -> int:
 
 def click_category(page, name: str) -> bool:
     try:
-        btn = page.locator(f"button:has-text('{name}')").first
+        btn = page.locator(f"button:has-text('{name}'), [role='tab']:has-text('{name}')").first
         if btn.count() == 0:
             btn = page.get_by_role("button", name=name).first
         if btn.count() == 0:
             return False
+        btn.scroll_into_view_if_needed(timeout=4000)
         btn.click(timeout=5000)
-        page.wait_for_timeout(1200)
+        page.wait_for_timeout(1500)
         return True
     except Exception:
         return False
 
 
-def click_show_more_all_the_way(page) -> int:
-    clicks = 0
-    while True:
-        try:
-            btn = page.locator("button:has-text('Daha çox'), button:has-text('Show more')").first
-            if btn.count() == 0 or not btn.is_visible() or not btn.is_enabled():
-                break
-            btn.click(timeout=5000)
-            page.wait_for_timeout(800)
-            clicks += 1
-        except Exception:
-            break
-    return clicks
-
-
-def fetch_exhaustive_api(page, captured_requests: list, found: dict):
-    """
-    Tutulmuş stock/msisdn sorğuları üzərindən 055 və 099 prefiksləri üzrə
-    bütün səhifələri boş/təkrar cavab gələnə qədər tam çəkir.
-    """
-    stock_templates = {}
+def fetch_all_pages_for_templates(page, captured_requests: list, found: dict):
+    seen_templates = set()
 
     for req_info in captured_requests:
         raw_url = req_info["url"]
         if "/stock/msisdn" not in raw_url:
             continue
+
         parsed = urllib.parse.urlparse(raw_url)
         qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
-        levels_val = tuple(qs.get("levels", [""]))
-        org_val = tuple(qs.get("organization", [""]))
-        tab_val = tuple(qs.get("msisdnType", [""]))
-        key = (parsed.netloc, parsed.path, levels_val, org_val, tab_val)
-        if key not in stock_templates:
-            stock_templates[key] = (parsed, qs, req_info["headers"])
 
-    print(f"\n[API Tam Tarama] {len(stock_templates)} səviyyə/filtr şablonu tapıldı.", flush=True)
+        page_param = None
+        for candidate in ["page", "pageNumber", "pageNo", "p", "pageIndex"]:
+            if candidate in qs:
+                page_param = candidate
+                break
 
-    for idx, (parsed, base_qs, headers) in enumerate(stock_templates.values(), start=1):
-        levels_str = ",".join(base_qs.get("levels", ["ALL"]))
-        print(f"  [{idx}/{len(stock_templates)}] levels={levels_str} yoxlanılır...", flush=True)
+        if not page_param:
+            continue
 
-        for pfx in PREFIXES:
-            qs = {k: list(v) for k, v in base_qs.items()}
-            qs["number"] = [f"{pfx}******" if pfx else ""]
-            qs["size"] = ["50"]
+        qs_no_page = {k: v for k, v in qs.items() if k != page_param}
+        template_key = (parsed.netloc, parsed.path, json.dumps(qs_no_page, sort_keys=True))
+        if template_key in seen_templates:
+            continue
+        seen_templates.add(template_key)
 
-            page_num = 0
-            seen_page_signatures = set()
-            stagnant_pages = 0
+        levels_str = ",".join(qs.get("levels", ["ALL"]))
+        print(f"\n[API Tam Səhifə Çəkimi] levels={levels_str} | qs={dict(qs_no_page)}", flush=True)
 
-            while True:
-                qs["page"] = [str(page_num)]
-                new_query = urllib.parse.urlencode(qs, doseq=True)
-                target_url = urllib.parse.urlunparse(parsed._replace(query=new_query))
+        page_num = 0
+        seen_signatures = set()
+        empty_pages = 0
 
-                try:
-                    resp = page.context.request.get(target_url, headers=headers, timeout=25000)
-                    if not resp.ok:
-                        break
-                    data = resp.json()
-                except Exception:
+        while True:
+            qs[page_param] = [str(page_num)]
+            new_query = urllib.parse.urlencode(qs, doseq=True)
+            target_url = urllib.parse.urlunparse(parsed._replace(query=new_query))
+
+            try:
+                resp = page.context.request.get(target_url, headers=req_info["headers"], timeout=25000)
+                if not resp.ok:
+                    print(f"    page={page_num}: HTTP {resp.status} — dayanıldı.", flush=True)
                     break
+                data = resp.json()
+            except Exception as e:
+                print(f"    page={page_num}: sorğu xətası ({e}) — dayanıldı.", flush=True)
+                break
 
-                items, meta = extract_list_and_meta(data)
-                if not items:
+            items, meta = extract_list_and_meta(data)
+            if not items:
+                empty_pages += 1
+                if empty_pages >= 2:
+                    print(f"    page={page_num}: boş cavab — bu şablon bitdi.", flush=True)
                     break
-
-                sig = tuple(
-                    f"{x.get('prefix','')}-{x.get('msisdn','')}-{x.get('price','')}"
-                    for x in items[:5] if isinstance(x, dict)
-                )
-                if sig in seen_page_signatures:
-                    break
-                seen_page_signatures.add(sig)
-
-                before = len(found)
-                parse_items(data, found)
-                if len(found) == before:
-                    stagnant_pages += 1
-                else:
-                    stagnant_pages = 0
-
-                if stagnant_pages >= 5:
-                    break
-
-                total_pages = meta.get("totalPages") or meta.get("lastPage")
-                if isinstance(total_pages, int) and page_num + 1 >= total_pages:
-                    break
-
                 page_num += 1
+                continue
 
-            if page_num > 0:
-                print(
-                    f"    pfx='{pfx or 'ALL'}': {page_num + 1} səhifə | cəmi unikal: {len(found)}",
-                    flush=True,
-                )
+            empty_pages = 0
+
+            sig = tuple(
+                f"{x.get('prefix','')}-{x.get('msisdn','')}-{x.get('price','')}"
+                for x in items if isinstance(x, dict)
+            )
+            if sig in seen_signatures:
+                print(f"    page={page_num}: təkrar səhifə — sona çatıldı.", flush=True)
+                break
+            seen_signatures.add(sig)
+
+            parse_items(data, found)
+
+            if page_num > 0 and page_num % 200 == 0:
+                print(f"    irəliləyiş: page={page_num} | cəmi unikal nömrə: {len(found)}", flush=True)
+
+            total_pages = meta.get("totalPages") or meta.get("lastPage")
+            if isinstance(total_pages, int) and page_num + 1 >= total_pages:
+                print(f"    page={page_num}: totalPages ({total_pages}) tamamlandı.", flush=True)
+                break
+
+            page_num += 1
 
 
 def github_request(method: str, url: str, token: str, payload: Optional[dict] = None) -> Optional[dict]:
@@ -234,7 +230,7 @@ def sync_local_and_github(grouped: dict, repo: str, token: str, branch: str, fol
         if existing_name.endswith(".json") and existing_name not in active_filenames:
             try:
                 os.remove(os.path.join(LOCAL_DIR, existing_name))
-                print(f"Lokal silindi (boş/köhnə): {existing_name}", flush=True)
+                print(f"Lokal silindi: {existing_name}", flush=True)
             except OSError:
                 pass
 
@@ -251,7 +247,7 @@ def sync_local_and_github(grouped: dict, repo: str, token: str, branch: str, fol
         return
 
     clean_folder = folder.strip("/")
-    print(f"\nGitHub '{clean_folder}/' bazası sinxronlaşdırılır...", flush=True)
+    print(f"\nGitHub '{clean_folder}/' bazası yenilənir...", flush=True)
 
     folder_url = f"https://api.github.com/repos/{repo}/contents/{urllib.parse.quote(clean_folder)}?ref={urllib.parse.quote(branch)}"
     remote_entries = github_request("GET", folder_url, token)
@@ -287,7 +283,7 @@ def sync_local_and_github(grouped: dict, repo: str, token: str, branch: str, fol
         ).decode("ascii")
 
         put_body = {
-            "message": f"Sync {repo_path} ({len(nums)} active numbers)",
+            "message": f"Sync {repo_path} ({len(nums)} numbers)",
             "content": encoded,
             "branch": branch,
         }
@@ -299,10 +295,12 @@ def sync_local_and_github(grouped: dict, repo: str, token: str, branch: str, fol
 
 
 def main():
+    categories = get_target_categories(MODE)
     url = f"{BASE_URL}?tab=esim"
     found = {}
     captured_requests = []
 
+    print(f"Rejim: {MODE} | Kateqoriyalar: {', '.join(categories)}", flush=True)
     print(f"eSIM bazası yığılır: {url}", flush=True)
 
     with sync_playwright() as p:
@@ -338,19 +336,18 @@ def main():
         page.goto(url, wait_until="networkidle", timeout=60000)
         page.wait_for_timeout(2000)
 
-        for cat in CATEGORIES:
+        for cat in categories:
             if click_category(page, cat):
-                clicks = click_show_more_all_the_way(page)
-                print(f"  {cat}: +{clicks} klik (toplam: {len(found)})", flush=True)
+                print(f"  Kateqoriya tutuldu: {cat} (hazırkı unikal: {len(found)})", flush=True)
 
-        fetch_exhaustive_api(page, captured_requests, found)
+        fetch_all_pages_for_templates(page, captured_requests, found)
         browser.close()
 
     grouped = {}
     for number, price in found.items():
         grouped.setdefault(price, []).append(number)
 
-    print(f"\nCəmi aktiv unikal nömrə (≥ {MIN_PRICE:g} ₼): {len(found)}", flush=True)
+    print(f"\nCəmi unikal nömrə (≥ {MIN_PRICE:g} ₼): {len(found)}", flush=True)
     sync_local_and_github(
         grouped=grouped,
         repo=os.getenv("GITHUB_REPO", ""),
