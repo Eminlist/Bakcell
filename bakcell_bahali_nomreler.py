@@ -45,6 +45,13 @@ def get_target_categories(mode: str) -> list[str]:
     return PREMIUM_CATEGORIES
 
 
+def level_mode(levels: str) -> Optional[str]:
+    for cat, lv in CATEGORY_LEVELS.items():
+        if lv == levels:
+            return "sade" if cat in SADE_CATEGORIES else "premium"
+    return None
+
+
 def get_target_levels(mode: str) -> set[str]:
     cats = get_target_categories(mode)
     return {CATEGORY_LEVELS[c] for c in cats if c in CATEGORY_LEVELS}
@@ -130,7 +137,7 @@ def click_category(page, name: str) -> bool:
         return False
 
 
-def fetch_all_pages_for_templates(page, captured_requests: list, found: dict, target_levels: set[str]):
+def fetch_all_pages_for_templates(page, captured_requests: list, found_by_mode: dict, target_levels: set[str]):
     seen_templates = set()
     templates = []
 
@@ -190,6 +197,7 @@ def fetch_all_pages_for_templates(page, captured_requests: list, found: dict, ta
         qs = {k: list(v) for k, v in base_qs.items()}
         print(f"\n→ Şablon: levels={levels_str}", flush=True)
 
+        found = found_by_mode[level_mode(levels_str)]
         page_num = 0
         seen_page_items = set()
         empty_streak = 0
@@ -287,31 +295,15 @@ def github_request(method: str, url: str, token: str, payload: Optional[dict] = 
         raise RuntimeError(f"GitHub API xətası ({e.code}): {err_body}") from e
 
 
-def merge_existing(grouped: dict) -> None:
-    """Partial modes (premium/sade) keep the other mode's saved numbers."""
-    for name in os.listdir(LOCAL_DIR):
-        if not name.endswith(".json"):
-            continue
-        try:
-            price = float(name[:-5])
-            with open(os.path.join(LOCAL_DIR, name), encoding="utf-8") as fh:
-                old = json.load(fh)
-        except (ValueError, OSError):
-            continue
-        grouped[price] = sorted(set(grouped.get(price, [])) | {format_number("", n) for n in old})
-
-
-def sync_local_and_github(grouped: dict, repo: str, token: str, branch: str, folder: str):
-    os.makedirs(LOCAL_DIR, exist_ok=True)
-    full_run = MODE == "all"
-    if not full_run:
-        merge_existing(grouped)
+def sync_local_and_github(grouped: dict, repo: str, token: str, branch: str, folder: str, local_dir: str):
+    """Fully replace one mode folder: numbers no longer on the site are removed."""
+    os.makedirs(local_dir, exist_ok=True)
     active_filenames = {price_filename(p) for p, nums in grouped.items() if nums}
 
-    for existing_name in os.listdir(LOCAL_DIR):
-        if full_run and existing_name.endswith(".json") and existing_name not in active_filenames:
+    for existing_name in os.listdir(local_dir):
+        if existing_name.endswith(".json") and existing_name not in active_filenames:
             try:
-                os.remove(os.path.join(LOCAL_DIR, existing_name))
+                os.remove(os.path.join(local_dir, existing_name))
                 print(f"Lokal silindi: {existing_name}", flush=True)
             except OSError:
                 pass
@@ -321,7 +313,7 @@ def sync_local_and_github(grouped: dict, repo: str, token: str, branch: str, fol
         if not nums:
             continue
         fname = price_filename(price)
-        with open(os.path.join(LOCAL_DIR, fname), "w", encoding="utf-8") as f:
+        with open(os.path.join(local_dir, fname), "w", encoding="utf-8") as f:
             json.dump(nums, f, ensure_ascii=False, indent=2)
         print(f"Lokal yazıldı: {fname} → {len(nums)} nömrə", flush=True)
 
@@ -338,7 +330,7 @@ def sync_local_and_github(grouped: dict, repo: str, token: str, branch: str, fol
         for entry in remote_entries:
             r_name = entry.get("name", "")
             r_sha = entry.get("sha")
-            if full_run and r_name.endswith(".json") and r_name not in active_filenames and r_sha:
+            if r_name.endswith(".json") and r_name not in active_filenames and r_sha:
                 r_path = f"{clean_folder}/{r_name}" if clean_folder else r_name
                 del_url = f"https://api.github.com/repos/{repo}/contents/{urllib.parse.quote(r_path)}"
                 github_request(
@@ -378,9 +370,10 @@ def sync_local_and_github(grouped: dict, repo: str, token: str, branch: str, fol
 
 def main():
     categories = get_target_categories(MODE)
+    modes = ("premium", "sade") if MODE == "all" else (("sade",) if MODE == "sade" else ("premium",))
     target_levels = get_target_levels(MODE)
     url = f"{BASE_URL}?tab=esim"
-    found = {}
+    found_by_mode = {m: {} for m in ("premium", "sade") if m in modes}
     captured_requests = []
 
     print(f"Rejim: {MODE}", flush=True)
@@ -415,6 +408,7 @@ def main():
                 lv = ",".join(v.strip() for v in qs.get("levels", []) if v.strip())
                 if lv not in target_levels:
                     return
+                found = found_by_mode[level_mode(lv)]
                 try:
                     parse_items(response.json(), found)
                 except Exception:
@@ -429,30 +423,43 @@ def main():
 
         for cat in categories:
             if click_category(page, cat):
-                print(f"  ✓ {cat} (unikal: {len(found)})", flush=True)
+                print(f"  ✓ {cat} (unikal: {sum(len(d) for d in found_by_mode.values())})", flush=True)
             else:
                 print(f"  ✗ {cat} tapılmadı", flush=True)
 
-        fetch_all_pages_for_templates(page, captured_requests, found, target_levels)
+        fetch_all_pages_for_templates(page, captured_requests, found_by_mode, target_levels)
         browser.close()
 
-    grouped = {}
-    for number, price in found.items():
-        grouped.setdefault(price, []).append(number)
+    empty = [m for m, d in found_by_mode.items() if not d]
+    if empty:
+        raise SystemExit(
+            f"XƏTA: '{', '.join(empty)}' üçün 0 nömrə tapıldı (≥ {MIN_PRICE:g} ₼). "
+            "Saytdan/API-dən xəta ola bilər — heç nə silinmədi."
+        )
 
-    print(f"\n{'='*50}", flush=True)
-    print(f"Cəmi unikal nömrə (≥ {MIN_PRICE:g} ₼): {len(found)}", flush=True)
-    print(f"{'='*50}", flush=True)
-    for price in sorted(grouped.keys(), reverse=True):
-        print(f"  {price:>6g} ₼ → {len(grouped[price]):4d} nömrə", flush=True)
+    repo = os.getenv("GITHUB_REPO", "")
+    token = os.getenv("GITHUB_TOKEN", "")
+    branch = os.getenv("GITHUB_BRANCH", "main")
 
-    sync_local_and_github(
-        grouped=grouped,
-        repo=os.getenv("GITHUB_REPO", ""),
-        token=os.getenv("GITHUB_TOKEN", ""),
-        branch=os.getenv("GITHUB_BRANCH", "main"),
-        folder=GITHUB_FOLDER,
-    )
+    for mode, found in found_by_mode.items():
+        grouped = {}
+        for number, price in found.items():
+            grouped.setdefault(price, []).append(number)
+
+        print(f"\n{'='*50}", flush=True)
+        print(f"[{mode}] unikal nömrə (≥ {MIN_PRICE:g} ₼): {len(found)}", flush=True)
+        print(f"{'='*50}", flush=True)
+        for price in sorted(grouped.keys(), reverse=True):
+            print(f"  {price:>6g} ₼ → {len(grouped[price]):4d} nömrə", flush=True)
+
+        sync_local_and_github(
+            grouped=grouped,
+            repo=repo,
+            token=token,
+            branch=branch,
+            folder=f"{GITHUB_FOLDER}/{mode}",
+            local_dir=os.path.join(LOCAL_DIR, mode),
+        )
 
 
 if __name__ == "__main__":
