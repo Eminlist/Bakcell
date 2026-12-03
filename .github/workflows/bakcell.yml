@@ -1,0 +1,62 @@
+name: Bakcell Nömrə Skraper
+
+on:
+  workflow_dispatch:   # yalnız əl ilə işə salınır
+    inputs:
+      min_price:
+        description: 'Minimum qiymət (₼)'
+        required: false
+        default: '80'
+      tab:
+        description: 'esim və ya sim'
+        required: false
+        default: 'esim'
+      max_show_more:
+        description: 'Hər kateqoriyada "Daha çox" basma sayı'
+        required: false
+        default: '5'
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          pip install playwright
+          playwright install chromium --with-deps
+
+      - name: Run scraper
+        run: |
+          python bakcell_bahali_nomreler.py \
+            --min-price ${{ github.event.inputs.min_price || '80' }} \
+            --tab ${{ github.event.inputs.tab || 'esim' }} \
+            --max-show-more ${{ github.event.inputs.max_show_more || '5' }}
+
+      - name: Upload result
+        uses: actions/upload-artifact@v4
+        with:
+          name: bahali-nomreler
+          path: bahali_nomreler.txt
+          retention-days: 14
+
+      - name: Show summary
+        if: always()
+        run: |
+          if [ -f bahali_nomreler.txt ]; then
+            echo "=== Nəticə ==="
+            head -20 bahali_nomreler.txt
+            echo "..."
+            tail -10 bahali_nomreler.txt
+          else
+            echo "Nəticə faylı yaranmadı"
+          fi
