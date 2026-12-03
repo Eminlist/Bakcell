@@ -15,7 +15,7 @@ from playwright.sync_api import sync_playwright
 
 MIN_PRICE = float(os.getenv("MIN_PRICE", "3"))
 MAX_PAGES_PER_TEMPLATE = int(os.getenv("MAX_PAGES_PER_TEMPLATE", "300"))
-MAX_TOTAL_ITEMS = int(os.getenv("MAX_TOTAL_ITEMS", "20000"))  # Bürünc üçün 8k+ rahat keçir
+MAX_TOTAL_ITEMS = int(os.getenv("MAX_TOTAL_ITEMS", "20000"))
 LOCAL_DIR = os.getenv("LOCAL_DIR", "nomrəler")
 GITHUB_FOLDER = os.getenv("GITHUB_FOLDER", "nomrəler")
 MODE = os.getenv("MODE", "premium").strip().lower()
@@ -119,7 +119,6 @@ def parse_items(data, found: dict) -> int:
 
 def click_category(page, name: str) -> bool:
     try:
-        btn:
         btn = page.locator(f"button:has-text('{name}'), [role='tab']:has-text('{name}')").first
         if btn.count() == 0:
             btn = page.get_by_role("button", name=name).first
@@ -170,7 +169,7 @@ def fetch_all_pages_for_templates(page, captured_requests: list, found: dict, ta
 
         templates.append((parsed, qs_no_page, page_param, req_info["headers"], levels_str))
 
-    # Capture-dan gəlməyənləri də əlavə et (təhlükəsizlik üçün)
+    # Capture-dan gəlməyənləri də əlavə et
     existing_levels = {t[4] for t in templates}
     for lv in sorted(target_levels):
         if lv not in existing_levels:
@@ -219,7 +218,6 @@ def fetch_all_pages_for_templates(page, captured_requests: list, found: dict, ta
 
             items, pagination = extract_list_and_pagination(data)
 
-            # İlk səhifədə total yoxla
             if page_num == 0:
                 total_hint = pagination.get("total")
                 if total_hint and total_hint > MAX_TOTAL_ITEMS:
