@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """
-Bakcell eSIM nömrə skraperi (API səhifələmə diaqnostikası + tam çəkim)
+Bakcell eSIM Tam Baza Sinxronizatoru (Yalnız 055 və 099 prefiksləri)
+- Saytdakı aktual eSIM nömrələrini (≥ MIN_PRICE) 055 və 099 üzrə tam yığır.
+- Hər qiymət üçün nomrəler/<qiymət>.json faylını yeniləyir.
+- Saytda artıq olmayan nömrələri silir; boş qalan qiymət fayllarını ləğv edir.
 """
 
 import base64
@@ -19,6 +22,7 @@ GITHUB_FOLDER = os.getenv("GITHUB_FOLDER", "nomrəler")
 BASE_URL = "https://bakcell.com/number-sale"
 
 CATEGORIES = ["Platin", "Qızıl", "Titan", "Gümüş", "Bürünc", "Xrom", "Dəmir", "Sadə"]
+PREFIXES = ["", "055", "099"]
 
 
 def format_number(prefix: str, msisdn: str) -> str:
@@ -37,30 +41,26 @@ def price_filename(price: float) -> str:
     return f"{price:g}.json"
 
 
-def extract_list_from_payload(data) -> list:
-    """Müxtəlif API cavab strukturlarından nömrə siyahısını tapır."""
-    if isinstance(data, list):
-        return data
+def extract_list_and_meta(data) -> tuple[list, dict]:
     if not isinstance(data, dict):
-        return []
+        return [], {}
+    items = data.get("data")
+    if isinstance(items, dict):
+        items = items.get("content") or items.get("items") or items.get("data") or []
+    if not isinstance(items, list):
+        items = data.get("content") or data.get("items") or []
+    if not isinstance(items, list):
+        items = []
 
-    for key in ["data", "content", "items", "results", "result", "numbers", "msisdns", "list"]:
-        val = data.get(key)
-        if isinstance(val, list):
-            return val
-        if isinstance(val, dict):
-            for sub_key in ["data", "content", "items", "results", "list"]:
-                if isinstance(val.get(sub_key), list):
-                    return val[sub_key]
-    return []
+    meta = data.get("metadata")
+    if not isinstance(meta, dict):
+        meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+    return items, meta
 
 
 def parse_items(data, found: dict) -> int:
-    items = extract_list_from_payload(data)
-    if not items:
-        return 0
-
-    added_or_updated = 0
+    items, _ = extract_list_and_meta(data)
+    added = 0
     for item in items:
         if not isinstance(item, dict):
             continue
@@ -86,9 +86,8 @@ def parse_items(data, found: dict) -> int:
         formatted = format_number(prefix, msisdn)
         if formatted not in found or price > found[formatted]:
             found[formatted] = price
-            added_or_updated += 1
-
-    return added_or_updated
+            added += 1
+    return added
 
 
 def click_category(page, name: str) -> bool:
@@ -113,103 +112,94 @@ def click_show_more_all_the_way(page) -> int:
             if btn.count() == 0 or not btn.is_visible() or not btn.is_enabled():
                 break
             btn.click(timeout=5000)
-            page.wait_for_timeout(900)
+            page.wait_for_timeout(800)
             clicks += 1
         except Exception:
             break
     return clicks
 
 
-def fetch_all_api_pages(page, captured_requests: list, found: dict):
-    seen_templates = set()
+def fetch_exhaustive_api(page, captured_requests: list, found: dict):
+    """
+    Tutulmuş stock/msisdn sorğuları üzərindən 055 və 099 prefiksləri üzrə
+    bütün səhifələri boş/təkrar cavab gələnə qədər tam çəkir.
+    """
+    stock_templates = {}
 
     for req_info in captured_requests:
         raw_url = req_info["url"]
-        method = req_info.get("method", "GET")
+        if "/stock/msisdn" not in raw_url:
+            continue
         parsed = urllib.parse.urlparse(raw_url)
         qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+        levels_val = tuple(qs.get("levels", [""]))
+        org_val = tuple(qs.get("organization", [""]))
+        tab_val = tuple(qs.get("msisdnType", [""]))
+        key = (parsed.netloc, parsed.path, levels_val, org_val, tab_val)
+        if key not in stock_templates:
+            stock_templates[key] = (parsed, qs, req_info["headers"])
 
-        page_param = None
-        for candidate in ["page", "pageNumber", "pageNo", "p", "pageIndex"]:
-            if candidate in qs:
-                page_param = candidate
-                break
+    print(f"\n[API Tam Tarama] {len(stock_templates)} səviyyə/filtr şablonu tapıldı.", flush=True)
 
-        qs_no_page = {k: v for k, v in qs.items() if k != page_param}
-        template_key = (method, parsed.netloc, parsed.path, json.dumps(qs_no_page, sort_keys=True))
-        if template_key in seen_templates:
-            continue
-        seen_templates.add(template_key)
+    for idx, (parsed, base_qs, headers) in enumerate(stock_templates.values(), start=1):
+        levels_str = ",".join(base_qs.get("levels", ["ALL"]))
+        print(f"  [{idx}/{len(stock_templates)}] levels={levels_str} yoxlanılır...", flush=True)
 
-        sample_keys = list(req_info["sample_data"].keys()) if isinstance(req_info.get("sample_data"), dict) else type(req_info.get("sample_data")).__name__
-        print(f"  [API] {method} {parsed.path} | qs={dict(qs)} | keys={sample_keys}", flush=True)
+        for pfx in PREFIXES:
+            qs = {k: list(v) for k, v in base_qs.items()}
+            qs["number"] = [f"{pfx}******" if pfx else ""]
+            qs["size"] = ["50"]
 
-        if not page_param:
-            continue
-
-        for size_param in ["size", "pageSize", "limit", "perPage"]:
-            if size_param in qs:
-                qs[size_param] = ["100"]
-
-        start_val = int(qs[page_param][0]) if qs[page_param] and qs[page_param][0].isdigit() else 0
-        for start_page in ([start_val] if start_val == 0 else [0, start_val]):
-            current_page = start_page
-            empty_streak = 0
-            fetched_pages = 0
+            page_num = 0
+            seen_page_signatures = set()
+            stagnant_pages = 0
 
             while True:
-                qs[page_param] = [str(current_page)]
+                qs["page"] = [str(page_num)]
                 new_query = urllib.parse.urlencode(qs, doseq=True)
                 target_url = urllib.parse.urlunparse(parsed._replace(query=new_query))
 
                 try:
-                    if method.upper() == "POST" and req_info.get("post_data"):
-                        body_obj = json.loads(req_info["post_data"])
-                        if isinstance(body_obj, dict):
-                            for bk in ["page", "pageNumber", "pageNo", "pageIndex"]:
-                                if bk in body_obj:
-                                    body_obj[bk] = current_page
-                            for sk in ["size", "pageSize", "limit", "perPage"]:
-                                if sk in body_obj:
-                                    body_obj[sk] = 100
-                        resp = page.context.request.post(
-                            target_url,
-                            headers=req_info["headers"],
-                            data=json.dumps(body_obj),
-                            timeout=25000,
-                        )
-                    else:
-                        resp = page.context.request.get(
-                            target_url,
-                            headers=req_info["headers"],
-                            timeout=25000,
-                        )
-
+                    resp = page.context.request.get(target_url, headers=headers, timeout=25000)
                     if not resp.ok:
                         break
                     data = resp.json()
                 except Exception:
                     break
 
-                items = extract_list_from_payload(data)
+                items, meta = extract_list_and_meta(data)
                 if not items:
-                    empty_streak += 1
-                    if empty_streak >= 2:
-                        break
-                    current_page += 1
-                    continue
+                    break
 
-                empty_streak = 0
-                fetched_pages += 1
-                new_found = parse_items(data, found)
+                sig = tuple(
+                    f"{x.get('prefix','')}-{x.get('msisdn','')}-{x.get('price','')}"
+                    for x in items[:5] if isinstance(x, dict)
+                )
+                if sig in seen_page_signatures:
+                    break
+                seen_page_signatures.add(sig)
 
-                if fetched_pages % 10 == 0 or new_found > 0:
-                    print(
-                        f"    start={start_page} page={current_page}: items={len(items)}, yeni={new_found}, toplam={len(found)}",
-                        flush=True,
-                    )
+                before = len(found)
+                parse_items(data, found)
+                if len(found) == before:
+                    stagnant_pages += 1
+                else:
+                    stagnant_pages = 0
 
-                current_page += 1
+                if stagnant_pages >= 5:
+                    break
+
+                total_pages = meta.get("totalPages") or meta.get("lastPage")
+                if isinstance(total_pages, int) and page_num + 1 >= total_pages:
+                    break
+
+                page_num += 1
+
+            if page_num > 0:
+                print(
+                    f"    pfx='{pfx or 'ALL'}': {page_num + 1} səhifə | cəmi unikal: {len(found)}",
+                    flush=True,
+                )
 
 
 def github_request(method: str, url: str, token: str, payload: Optional[dict] = None) -> Optional[dict]:
@@ -236,11 +226,55 @@ def github_request(method: str, url: str, token: str, payload: Optional[dict] = 
         raise RuntimeError(f"GitHub API xətası ({e.code}): {err_body}") from e
 
 
-def push_to_github(grouped: dict, repo: str, token: str, branch: str, folder: str):
-    clean_folder = folder.strip("/")
-    sorted_prices = sorted(grouped.keys(), reverse=True)
+def sync_local_and_github(grouped: dict, repo: str, token: str, branch: str, folder: str):
+    os.makedirs(LOCAL_DIR, exist_ok=True)
+    active_filenames = {price_filename(p) for p, nums in grouped.items() if nums}
 
-    for price in sorted_prices:
+    for existing_name in os.listdir(LOCAL_DIR):
+        if existing_name.endswith(".json") and existing_name not in active_filenames:
+            try:
+                os.remove(os.path.join(LOCAL_DIR, existing_name))
+                print(f"Lokal silindi (boş/köhnə): {existing_name}", flush=True)
+            except OSError:
+                pass
+
+    for price in sorted(grouped.keys(), reverse=True):
+        nums = sorted(grouped[price])
+        if not nums:
+            continue
+        fname = price_filename(price)
+        with open(os.path.join(LOCAL_DIR, fname), "w", encoding="utf-8") as f:
+            json.dump(nums, f, ensure_ascii=False, indent=2)
+        print(f"Lokal yazıldı: {fname} -> {len(nums)} nömrə", flush=True)
+
+    if not (repo and token):
+        return
+
+    clean_folder = folder.strip("/")
+    print(f"\nGitHub '{clean_folder}/' bazası sinxronlaşdırılır...", flush=True)
+
+    folder_url = f"https://api.github.com/repos/{repo}/contents/{urllib.parse.quote(clean_folder)}?ref={urllib.parse.quote(branch)}"
+    remote_entries = github_request("GET", folder_url, token)
+
+    if isinstance(remote_entries, list):
+        for entry in remote_entries:
+            r_name = entry.get("name", "")
+            r_sha = entry.get("sha")
+            if r_name.endswith(".json") and r_name not in active_filenames and r_sha:
+                r_path = f"{clean_folder}/{r_name}" if clean_folder else r_name
+                del_url = f"https://api.github.com/repos/{repo}/contents/{urllib.parse.quote(r_path)}"
+                github_request(
+                    "DELETE",
+                    del_url,
+                    token,
+                    payload={"message": f"Remove stale {r_path}", "sha": r_sha, "branch": branch},
+                )
+                print(f"  ✗ Silindi: {r_path}", flush=True)
+
+    for price in sorted(grouped.keys(), reverse=True):
+        nums = sorted(grouped[price])
+        if not nums:
+            continue
         fname = price_filename(price)
         repo_path = f"{clean_folder}/{fname}" if clean_folder else fname
         api_url = f"https://api.github.com/repos/{repo}/contents/{urllib.parse.quote(repo_path)}"
@@ -248,21 +282,20 @@ def push_to_github(grouped: dict, repo: str, token: str, branch: str, folder: st
         existing_meta = github_request("GET", f"{api_url}?ref={urllib.parse.quote(branch)}", token)
         existing_sha = existing_meta.get("sha") if isinstance(existing_meta, dict) else None
 
-        numbers_list = grouped[price]
         encoded = base64.b64encode(
-            json.dumps(numbers_list, ensure_ascii=False, indent=2).encode("utf-8")
+            json.dumps(nums, ensure_ascii=False, indent=2).encode("utf-8")
         ).decode("ascii")
 
-        payload = {
-            "message": f"Update {repo_path} ({len(numbers_list)} numbers)",
+        put_body = {
+            "message": f"Sync {repo_path} ({len(nums)} active numbers)",
             "content": encoded,
             "branch": branch,
         }
         if existing_sha:
-            payload["sha"] = existing_sha
+            put_body["sha"] = existing_sha
 
-        github_request("PUT", api_url, token, payload=payload)
-        print(f"  ✓ {repo_path} ({len(numbers_list)} nömrə)", flush=True)
+        github_request("PUT", api_url, token, payload=put_body)
+        print(f"  ✓ {repo_path} ({len(nums)} nömrə)", flush=True)
 
 
 def main():
@@ -270,7 +303,7 @@ def main():
     found = {}
     captured_requests = []
 
-    print(f"eSIM bölməsi yığılır: {url}", flush=True)
+    print(f"eSIM bazası yığılır: {url}", flush=True)
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
@@ -292,15 +325,11 @@ def main():
                 url_lower = response.url.lower()
                 if "msisdn" not in url_lower and "number" not in url_lower:
                     return
-                payload = response.json()
                 captured_requests.append({
                     "url": response.url,
-                    "method": response.request.method,
                     "headers": response.request.headers,
-                    "post_data": response.request.post_data,
-                    "sample_data": payload,
                 })
-                parse_items(payload, found)
+                parse_items(response.json(), found)
             except Exception:
                 pass
 
@@ -314,28 +343,21 @@ def main():
                 clicks = click_show_more_all_the_way(page)
                 print(f"  {cat}: +{clicks} klik (toplam: {len(found)})", flush=True)
 
-        fetch_all_api_pages(page, captured_requests, found)
+        fetch_exhaustive_api(page, captured_requests, found)
         browser.close()
 
     grouped = {}
     for number, price in found.items():
         grouped.setdefault(price, []).append(number)
 
-    os.makedirs(LOCAL_DIR, exist_ok=True)
-    for price in sorted(grouped.keys(), reverse=True):
-        numbers_sorted = sorted(grouped[price])
-        fname = price_filename(price)
-        with open(os.path.join(LOCAL_DIR, fname), "w", encoding="utf-8") as f:
-            json.dump(numbers_sorted, f, ensure_ascii=False, indent=2)
-        print(f"Lokal yazıldı: {fname} -> {len(numbers_sorted)} nömrə", flush=True)
-
-    repo = os.getenv("GITHUB_REPO", "")
-    token = os.getenv("GITHUB_TOKEN", "")
-    branch = os.getenv("GITHUB_BRANCH", "main")
-
-    if repo and token and grouped:
-        print(f"\nGitHub '{GITHUB_FOLDER}/' qovluğuna yazılır...", flush=True)
-        push_to_github(grouped, repo, token, branch, GITHUB_FOLDER)
+    print(f"\nCəmi aktiv unikal nömrə (≥ {MIN_PRICE:g} ₼): {len(found)}", flush=True)
+    sync_local_and_github(
+        grouped=grouped,
+        repo=os.getenv("GITHUB_REPO", ""),
+        token=os.getenv("GITHUB_TOKEN", ""),
+        branch=os.getenv("GITHUB_BRANCH", "main"),
+        folder=GITHUB_FOLDER,
+    )
 
 
 if __name__ == "__main__":
