@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-Bakcell eSIM Nömrə Skraperi (Tam Səhifələmə Fix: page=0,1,2,3...)
-- Platin daxil olmaqla bütün kateqoriyalarda page=1, 2, 3, 4... ardıcıllığı ilə axıra kimi çəkir.
-- MODE=premium : Platin, Qızıl, Titan, Gümüş, Bürünc, Xrom, Dəmir
-- MODE=sade    : Yalnız Sadə
+Bakcell eSIM Nömrə Skraperi (Kateqoriya/Level üzrə Tam Səhifə Çəkimi)
+- Hər kateqoriyanın öz `levels` sorğusunu tutur və page=0,1,2... üzrə axıra kimi çəkir.
+- Yalnız 055 və 099 prefikslərində ≥ MIN_PRICE nömrələri toplayır.
+- Hər qiymət üçün nomrəler/<qiymət>.json faylını yeniləyir, saytda olmayanları silir.
 """
 
 import base64
@@ -118,7 +118,13 @@ def click_category(page, name: str) -> bool:
 
 
 def fetch_all_pages_for_templates(page, captured_requests: list, found: dict):
+    """
+    Əvvəlcə `levels` parametri olan bütün kateqoriya sorğularını axıra qədər çəkir,
+    sonra `levels` olmayan ümumi sorğunu çəkir.
+    """
     seen_templates = set()
+    specific_templates = []
+    general_templates = []
 
     for req_info in captured_requests:
         raw_url = req_info["url"]
@@ -143,14 +149,27 @@ def fetch_all_pages_for_templates(page, captured_requests: list, found: dict):
             continue
         seen_templates.add(template_key)
 
-        levels_str = ",".join(qs.get("levels", ["ALL"]))
-        print(f"\n[API Tam Səhifə Çəkimi] levels={levels_str} | qs={dict(qs_no_page)}", flush=True)
+        entry = (parsed, qs, page_param, req_info["headers"])
+        if "levels" in qs and qs["levels"] and any(v.strip() for v in qs["levels"]):
+            specific_templates.append(entry)
+        else:
+            general_templates.append(entry)
 
-        # Bakcell API-də page=0 və page=1 eyni nəticə verə bilər, page=2 isə 2-ci səhifədir!
-        # Buna görə 0-dan başlayırıq, amma təkrar səhifə yoxlamasını yalnız page >= 2 olduqda tətbiq edirik.
+    ordered_templates = specific_templates + general_templates
+    print(
+        f"\n[API Tam Səhifə Çəkimi] Cəmi {len(ordered_templates)} şablon "
+        f"({len(specific_templates)} level-li, {len(general_templates)} ümumi).",
+        flush=True,
+    )
+
+    for parsed, base_qs, page_param, headers in ordered_templates:
+        qs = {k: list(v) for k, v in base_qs.items()}
+        levels_str = ",".join(qs.get("levels", ["ALL"]))
+        print(f"\n  → Şablon: levels={levels_str} | qs={dict(qs)}", flush=True)
+
         page_num = 0
-        seen_signatures = set()
-        empty_pages = 0
+        seen_page_items = set()
+        empty_streak = 0
 
         while True:
             qs[page_param] = [str(page_num)]
@@ -158,48 +177,52 @@ def fetch_all_pages_for_templates(page, captured_requests: list, found: dict):
             target_url = urllib.parse.urlunparse(parsed._replace(query=new_query))
 
             try:
-                resp = page.context.request.get(target_url, headers=req_info["headers"], timeout=25000)
+                resp = page.context.request.get(target_url, headers=headers, timeout=25000)
                 if not resp.ok:
-                    print(f"    page={page_num}: HTTP {resp.status} — dayanıldı.", flush=True)
+                    print(f"    page={page_num}: HTTP {resp.status} — dayandı.", flush=True)
                     break
                 data = resp.json()
             except Exception as e:
-                print(f"    page={page_num}: sorğu xətası ({e}) — dayanıldı.", flush=True)
+                print(f"    page={page_num}: xəta ({e}) — dayandı.", flush=True)
                 break
 
             items, meta = extract_list_and_meta(data)
             if not items:
-                empty_pages += 1
-                if empty_pages >= 2:
-                    print(f"    page={page_num}: boş cavab — bu şablon bitdi.", flush=True)
+                empty_streak += 1
+                if empty_streak >= 2:
+                    print(f"    page={page_num}: boş səhifə — bu şablon bitdi.", flush=True)
                     break
                 page_num += 1
                 continue
 
-            empty_pages = 0
+            empty_streak = 0
 
-            sig = tuple(
-                f"{x.get('prefix','')}-{x.get('msisdn','')}-{x.get('price','')}"
+            # Bu səhifədəki nömrələrin əvvəlki səhifələrdə tam təkrarlanıb-təkrarlanmadığını yoxla
+            current_page_nums = tuple(
+                f"{x.get('prefix','')}-{x.get('msisdn','')}"
                 for x in items if isinstance(x, dict)
             )
-            if page_num >= 2 and sig in seen_signatures:
-                print(f"    page={page_num}: təkrar səhifə — sona çatıldı.", flush=True)
+            if page_num >= 2 and all(n in seen_page_items for n in current_page_nums if n != "-"):
+                print(f"    page={page_num}: bütün nömrələr təkrarlandı — bu şablon bitdi.", flush=True)
                 break
-            seen_signatures.add(sig)
+
+            for n in current_page_nums:
+                if n != "-":
+                    seen_page_items.add(n)
 
             before = len(found)
             parse_items(data, found)
             added = len(found) - before
 
-            if page_num <= 10 or page_num % 100 == 0:
+            if page_num <= 15 or page_num % 100 == 0:
                 print(
                     f"    page={page_num}: gələn={len(items)}, yeni={added}, cəmi={len(found)}",
                     flush=True,
                 )
 
             total_pages = meta.get("totalPages") or meta.get("lastPage")
-            if isinstance(total_pages, int) and page_num >= total_pages:
-                print(f"    page={page_num}: totalPages ({total_pages}) tamamlandı.", flush=True)
+            if isinstance(total_pages, int) and page_num + 1 >= total_pages:
+                print(f"    page={page_num}: totalPages ({total_pages}) çatdı.", flush=True)
                 break
 
             page_num += 1
