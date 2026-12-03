@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Rejim: premium (Sadəyə kimi hamısı) və ya sade (yalnız Sadə)'
+        description: 'Rejim: premium (Sadəyə kimi hamısı), sade (yalnız Sadə) və ya all (tam baza)'
         type: choice
         required: true
         default: 'premium'
@@ -16,9 +16,14 @@ on:
         description: 'Minimum qiymət (₼), maksimum limitsizdir'
         required: true
         default: '3'
+      resume:
+        description: 'Yarımçıq run-u davam etdir (limitdən sonra avtomatik true olur)'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   scrape:
@@ -54,13 +59,25 @@ jobs:
         run: playwright install-deps chromium
 
       - name: Run scraper
+        id: scrape
         env:
           MODE: ${{ github.event.inputs.mode }}
           MIN_PRICE: ${{ github.event.inputs.min_price }}
+          RESUME: ${{ github.event.inputs.resume }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPO: ${{ github.repository }}
           GITHUB_BRANCH: ${{ github.ref_name }}
           # İstəsən buradan da tənzimləyə bilərsən:
           # MAX_PAGES_PER_TEMPLATE: "300"
           # MAX_TOTAL_ITEMS: "8000"
-        run: python bakcell_bahali_nomreler.py
+        run: python bakcell.py
+
+      - name: Restart to continue (6 hour limit)
+        if: steps.scrape.outputs.incomplete == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run bakcell.yml --ref "${{ github.ref_name }}" \
+            -f mode="${{ github.event.inputs.mode }}" \
+            -f min_price="${{ github.event.inputs.min_price }}" \
+            -f resume=true

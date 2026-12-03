@@ -5,19 +5,28 @@ Bakcell saytından bahalı eSIM/SIM nömrələrini avtomatik toplayır.
 ## Lokal işə salma
 
 ```bash
-pip install playwright
+pip install -r requirements.txt
 playwright install chromium
 
-# Minimum 80 ₼, maksimum limitsiz (MODE: premium | sade | all)
-MIN_PRICE=80 MODE=premium python bakcell_bahali_nomreler.py
+# MODE: premium | sade | all
+MIN_PRICE=3 MODE=all python bakcell.py
 ```
 
 ## GitHub Actions
 
 1. Repo → **Actions** → **Bakcell Nömrə Skraper** → **Run workflow**
-2. **Rejim** və **Minimum qiymət** seç (məs: 80, 150, 500) — **maksimum limitsizdir**
-3. Bitəndən sonra **Artifacts** → `bahali-nomreler` yüklə
+2. **Rejim** (`premium`, `sade`, `all`) və **Minimum qiymət** seç. Maksimum limitsizdir.
+3. Nəticə `Number/` qovluğuna yazılır.
 
-Nəticə `nomrəler/premium/` və `nomrəler/sade/` qovluqlarındakı `<qiymət>.json` fayllarına yazılır və repoya push olunur.
+## Nəticə formatı
 
-Hər run seçilmiş rejimin qovluğunu **tam əvəz edir**: saytda olmayan nömrələr və boş qalan qiymət faylları silinir. Saytdan 0 nömrə gələrsə (xəta ehtimalı), heç nə silinmir və run xəta ilə dayanır.
+`Number/Platin.json`, `Qızıl.json`, `Titan.json`, `Gümüş.json`, `Bürünc.json`, `Xrom.json`, `Dəmir.json`, `Sadə.json`:
+
+```json
+[{"number": "055 335 24 50", "price": 50}]
+```
+
+- Hər run seçilmiş kateqoriyaların fayllarını **tam əvəz edir**: saytda olmayan nömrələr silinir.
+- Eyni nömrə iki kateqoriyada çıxsa, yüksək qiymətli qalır.
+- API səhifəsi alınmasa run xəta ilə dayanır və heç nə silinmir.
+- 6 saatlıq limit yaxınlaşanda irəliləyiş `state/scrape_state.json`-a yazılır, workflow özünü yenidən işə salıb qaldığı yerdən davam edir.
