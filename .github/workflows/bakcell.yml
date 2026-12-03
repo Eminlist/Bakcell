@@ -11,6 +11,7 @@ on:
         options:
           - premium
           - sade
+          - all
 
 permissions:
   contents: write
@@ -40,4 +41,8 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPO: ${{ github.repository }}
           GITHUB_BRANCH: ${{ github.ref_name }}
+          # İstəsən buradan da tənzimləyə bilərsən:
+          # MIN_PRICE: "10"
+          # MAX_PAGES_PER_TEMPLATE: "300"
+          # MAX_TOTAL_ITEMS: "8000"
         run: python bakcell_bahali_nomreler.py
