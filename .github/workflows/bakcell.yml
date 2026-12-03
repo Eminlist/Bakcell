@@ -12,6 +12,10 @@ on:
           - premium
           - sade
           - all
+      min_price:
+        description: 'Minimum qiymət (₼), maksimum limitsizdir'
+        required: true
+        default: '3'
 
 permissions:
   contents: write
@@ -38,11 +42,11 @@ jobs:
       - name: Run scraper
         env:
           MODE: ${{ github.event.inputs.mode }}
+          MIN_PRICE: ${{ github.event.inputs.min_price }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPO: ${{ github.repository }}
           GITHUB_BRANCH: ${{ github.ref_name }}
           # İstəsən buradan da tənzimləyə bilərsən:
-          # MIN_PRICE: "10"
           # MAX_PAGES_PER_TEMPLATE: "300"
           # MAX_TOTAL_ITEMS: "8000"
         run: python bakcell_bahali_nomreler.py
