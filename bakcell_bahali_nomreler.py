@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """
-Bakcell eSIM nömrə skraperi
-3 ₼ və yuxarı bütün eSIM nömrələrini ən bahadan ən ucuza doğru axıra kimi yığır
-və hər qiymət üçün ayrı JSON faylına (məsələn: nomrəler/1800.json, nomrəler/3.json) yazır.
+Bakcell eSIM nömrə skraperi (API səhifələmə diaqnostikası + tam çəkim)
 """
 
 import base64
@@ -20,7 +18,6 @@ LOCAL_DIR = os.getenv("LOCAL_DIR", "nomrəler")
 GITHUB_FOLDER = os.getenv("GITHUB_FOLDER", "nomrəler")
 BASE_URL = "https://bakcell.com/number-sale"
 
-# Ən bahadan ən ucuza
 CATEGORIES = ["Platin", "Qızıl", "Titan", "Gümüş", "Bürünc", "Xrom", "Dəmir", "Sadə"]
 
 
@@ -40,13 +37,30 @@ def price_filename(price: float) -> str:
     return f"{price:g}.json"
 
 
-def parse_items(data, found: dict):
+def extract_list_from_payload(data) -> list:
+    """Müxtəlif API cavab strukturlarından nömrə siyahısını tapır."""
+    if isinstance(data, list):
+        return data
     if not isinstance(data, dict):
-        return
-    items = data.get("data") or data.get("content") or []
-    if not isinstance(items, list):
-        return
+        return []
 
+    for key in ["data", "content", "items", "results", "result", "numbers", "msisdns", "list"]:
+        val = data.get(key)
+        if isinstance(val, list):
+            return val
+        if isinstance(val, dict):
+            for sub_key in ["data", "content", "items", "results", "list"]:
+                if isinstance(val.get(sub_key), list):
+                    return val[sub_key]
+    return []
+
+
+def parse_items(data, found: dict) -> int:
+    items = extract_list_from_payload(data)
+    if not items:
+        return 0
+
+    added_or_updated = 0
     for item in items:
         if not isinstance(item, dict):
             continue
@@ -72,6 +86,9 @@ def parse_items(data, found: dict):
         formatted = format_number(prefix, msisdn)
         if formatted not in found or price > found[formatted]:
             found[formatted] = price
+            added_or_updated += 1
+
+    return added_or_updated
 
 
 def click_category(page, name: str) -> bool:
@@ -82,14 +99,13 @@ def click_category(page, name: str) -> bool:
         if btn.count() == 0:
             return False
         btn.click(timeout=5000)
-        page.wait_for_timeout(1000)
+        page.wait_for_timeout(1200)
         return True
     except Exception:
         return False
 
 
-def click_show_more_all_the_way(page):
-    """Səhifədə 'Daha çox' bitənə qədər dayanmadan basır."""
+def click_show_more_all_the_way(page) -> int:
     clicks = 0
     while True:
         try:
@@ -97,7 +113,7 @@ def click_show_more_all_the_way(page):
             if btn.count() == 0 or not btn.is_visible() or not btn.is_enabled():
                 break
             btn.click(timeout=5000)
-            page.wait_for_timeout(700)
+            page.wait_for_timeout(900)
             clicks += 1
         except Exception:
             break
@@ -105,25 +121,28 @@ def click_show_more_all_the_way(page):
 
 
 def fetch_all_api_pages(page, captured_requests: list, found: dict):
-    """Tutulmuş API sorğularının bütün səhifələrini sonuna qədər çəkir."""
     seen_templates = set()
 
     for req_info in captured_requests:
         raw_url = req_info["url"]
+        method = req_info.get("method", "GET")
         parsed = urllib.parse.urlparse(raw_url)
         qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
 
         page_param = None
-        for candidate in ["page", "pageNumber", "pageNo", "p"]:
+        for candidate in ["page", "pageNumber", "pageNo", "p", "pageIndex"]:
             if candidate in qs:
                 page_param = candidate
                 break
 
         qs_no_page = {k: v for k, v in qs.items() if k != page_param}
-        template_key = (parsed.netloc, parsed.path, json.dumps(qs_no_page, sort_keys=True))
+        template_key = (method, parsed.netloc, parsed.path, json.dumps(qs_no_page, sort_keys=True))
         if template_key in seen_templates:
             continue
         seen_templates.add(template_key)
+
+        sample_keys = list(req_info["sample_data"].keys()) if isinstance(req_info.get("sample_data"), dict) else type(req_info.get("sample_data")).__name__
+        print(f"  [API] {method} {parsed.path} | qs={dict(qs)} | keys={sample_keys}", flush=True)
 
         if not page_param:
             continue
@@ -132,43 +151,65 @@ def fetch_all_api_pages(page, captured_requests: list, found: dict):
             if size_param in qs:
                 qs[size_param] = ["100"]
 
-        current_page = int(qs[page_param][0]) if qs[page_param] and qs[page_param][0].isdigit() else 0
-        empty_streak = 0
-        print(f"  [API] {parsed.path} səhifələri çəkilir (başlanğıc: {current_page})...", flush=True)
-
-        while True:
-            qs[page_param] = [str(current_page)]
-            new_query = urllib.parse.urlencode(qs, doseq=True)
-            target_url = urllib.parse.urlunparse(parsed._replace(query=new_query))
-
-            try:
-                resp = page.context.request.get(target_url, headers=req_info["headers"], timeout=25000)
-                if not resp.ok:
-                    break
-                data = resp.json()
-            except Exception:
-                break
-
-            items = (data.get("data") or data.get("content") or []) if isinstance(data, dict) else []
-            if not items:
-                empty_streak += 1
-                if empty_streak >= 2:
-                    break
-                current_page += 1
-                continue
-
+        start_val = int(qs[page_param][0]) if qs[page_param] and qs[page_param][0].isdigit() else 0
+        for start_page in ([start_val] if start_val == 0 else [0, start_val]):
+            current_page = start_page
             empty_streak = 0
-            before = len(found)
-            parse_items(data, found)
+            fetched_pages = 0
 
-            if current_page % 10 == 0:
-                print(f"    səhifə {current_page} | +{len(found) - before} yeni | cəmi: {len(found)}", flush=True)
+            while True:
+                qs[page_param] = [str(current_page)]
+                new_query = urllib.parse.urlencode(qs, doseq=True)
+                target_url = urllib.parse.urlunparse(parsed._replace(query=new_query))
 
-            total_pages = data.get("totalPages") or data.get("lastPage")
-            if isinstance(total_pages, int) and current_page + 1 >= total_pages:
-                break
+                try:
+                    if method.upper() == "POST" and req_info.get("post_data"):
+                        body_obj = json.loads(req_info["post_data"])
+                        if isinstance(body_obj, dict):
+                            for bk in ["page", "pageNumber", "pageNo", "pageIndex"]:
+                                if bk in body_obj:
+                                    body_obj[bk] = current_page
+                            for sk in ["size", "pageSize", "limit", "perPage"]:
+                                if sk in body_obj:
+                                    body_obj[sk] = 100
+                        resp = page.context.request.post(
+                            target_url,
+                            headers=req_info["headers"],
+                            data=json.dumps(body_obj),
+                            timeout=25000,
+                        )
+                    else:
+                        resp = page.context.request.get(
+                            target_url,
+                            headers=req_info["headers"],
+                            timeout=25000,
+                        )
 
-            current_page += 1
+                    if not resp.ok:
+                        break
+                    data = resp.json()
+                except Exception:
+                    break
+
+                items = extract_list_from_payload(data)
+                if not items:
+                    empty_streak += 1
+                    if empty_streak >= 2:
+                        break
+                    current_page += 1
+                    continue
+
+                empty_streak = 0
+                fetched_pages += 1
+                new_found = parse_items(data, found)
+
+                if fetched_pages % 10 == 0 or new_found > 0:
+                    print(
+                        f"    start={start_page} page={current_page}: items={len(items)}, yeni={new_found}, toplam={len(found)}",
+                        flush=True,
+                    )
+
+                current_page += 1
 
 
 def github_request(method: str, url: str, token: str, payload: Optional[dict] = None) -> Optional[dict]:
@@ -251,11 +292,15 @@ def main():
                 url_lower = response.url.lower()
                 if "msisdn" not in url_lower and "number" not in url_lower:
                     return
+                payload = response.json()
                 captured_requests.append({
                     "url": response.url,
+                    "method": response.request.method,
                     "headers": response.request.headers,
+                    "post_data": response.request.post_data,
+                    "sample_data": payload,
                 })
-                parse_items(response.json(), found)
+                parse_items(payload, found)
             except Exception:
                 pass
 
@@ -272,7 +317,6 @@ def main():
         fetch_all_api_pages(page, captured_requests, found)
         browser.close()
 
-    # Qiymətə görə qruplaşdır (ən bahadan ən ucuza)
     grouped = {}
     for number, price in found.items():
         grouped.setdefault(price, []).append(number)
