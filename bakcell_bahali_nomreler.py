@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
-Bakcell eSIM Nömrə Skraperi
-- MODE=premium : Platin, Qızıl, Titan, Gümüş, Bürünc, Xrom, Dəmir (Sadə atılır)
+Bakcell eSIM Nömrə Skraperi (Dəqiq Kateqoriya Tutulması)
+- MODE=premium : Platin, Qızıl, Titan, Gümüş, Bürünc, Xrom, Dəmir
 - MODE=sade    : Yalnız Sadə
+- Hər kateqoriyanın öz API sorğusunu tutub yalnız onu axıra qədər çəkir (qarışıq ALL sorğusu yoxdur).
 """
 
 import base64
@@ -16,7 +17,6 @@ from typing import Optional
 from playwright.sync_api import sync_playwright
 
 MIN_PRICE = float(os.getenv("MIN_PRICE", "3"))
-MAX_PAGES_PER_TEMPLATE = int(os.getenv("MAX_PAGES_PER_TEMPLATE", "0"))
 LOCAL_DIR = os.getenv("LOCAL_DIR", "nomrəler")
 GITHUB_FOLDER = os.getenv("GITHUB_FOLDER", "nomrəler")
 MODE = os.getenv("MODE", "premium").strip().lower()
@@ -24,7 +24,6 @@ BASE_URL = "https://bakcell.com/number-sale"
 
 PREMIUM_CATEGORIES = ["Platin", "Qızıl", "Titan", "Gümüş", "Bürünc", "Xrom", "Dəmir"]
 SADE_CATEGORIES = ["Sadə"]
-SADE_LEVEL_CODES = {"16", "17"}
 
 
 def get_target_categories(mode: str) -> list[str]:
@@ -102,138 +101,121 @@ def parse_items(data, found: dict) -> int:
     return added
 
 
-def click_category(page, name: str) -> bool:
+def click_and_capture_category(page, name: str, found: dict) -> Optional[dict]:
+    """Kateqoriya düyməsinə basır və həmin kateqoriyanın öz /stock/msisdn sorğusunu tutur."""
     try:
         btn = page.locator(f"button:has-text('{name}'), [role='tab']:has-text('{name}')").first
         if btn.count() == 0:
             btn = page.get_by_role("button", name=name).first
         if btn.count() == 0:
-            return False
+            return None
+
         btn.scroll_into_view_if_needed(timeout=4000)
-        btn.click(timeout=5000)
-        page.wait_for_timeout(1200)
-        return True
+
+        with page.expect_response(
+            lambda r: "/stock/msisdn" in r.url and "levels=" in r.url,
+            timeout=10000,
+        ) as resp_info:
+            btn.click(timeout=5000)
+
+        resp = resp_info.value
+        try:
+            parse_items(resp.json(), found)
+        except Exception:
+            pass
+
+        return {
+            "category": name,
+            "url": resp.url,
+            "headers": resp.request.headers,
+        }
     except Exception:
-        return False
+        return None
 
 
-def is_sade_level_template(qs: dict) -> bool:
-    raw_levels = ",".join(qs.get("levels", []))
-    codes = {c.strip() for c in raw_levels.split(",") if c.strip()}
-    return bool(codes) and codes.issubset(SADE_LEVEL_CODES)
+def fetch_category_all_pages(page, req_info: dict, found: dict):
+    """Yalnız həmin kateqoriyanın `levels` sorğusunu 0-dan sonuna qədər çəkir."""
+    cat_name = req_info["category"]
+    parsed = urllib.parse.urlparse(req_info["url"])
+    qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
 
+    page_param = "page"
+    for candidate in ["page", "pageNumber", "pageNo", "p", "pageIndex"]:
+        if candidate in qs:
+            page_param = candidate
+            break
 
-def fetch_all_pages_for_templates(page, captured_requests: list, found: dict, mode: str):
-    seen_templates = set()
-    specific_templates = []
-    general_templates = []
+    levels_str = ",".join(qs.get("levels", ["?"]))
+    print(f"\n→ [{cat_name}] (levels={levels_str}) bütün səhifələr çəkilir...", flush=True)
 
-    for req_info in captured_requests:
-        raw_url = req_info["url"]
-        if "/stock/msisdn" not in raw_url:
-            continue
+    page_num = 0
+    seen_page_items = set()
+    empty_streak = 0
+    no_new_streak = 0
 
-        parsed = urllib.parse.urlparse(raw_url)
-        qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+    while True:
+        qs[page_param] = [str(page_num)]
+        target_url = urllib.parse.urlunparse(
+            parsed._replace(query=urllib.parse.urlencode(qs, doseq=True))
+        )
 
-        if mode == "premium" and is_sade_level_template(qs):
-            continue
-
-        page_param = None
-        for candidate in ["page", "pageNumber", "pageNo", "p", "pageIndex"]:
-            if candidate in qs:
-                page_param = candidate
+        try:
+            resp = page.context.request.get(target_url, headers=req_info["headers"], timeout=25000)
+            if not resp.ok:
+                print(f"   [{cat_name}] page={page_num}: HTTP {resp.status}", flush=True)
                 break
+            data = resp.json()
+        except Exception as e:
+            print(f"   [{cat_name}] page={page_num}: xəta {e}", flush=True)
+            break
 
-        if not page_param:
-            continue
-
-        qs_no_page = {k: v for k, v in qs.items() if k != page_param}
-        template_key = (parsed.netloc, parsed.path, json.dumps(qs_no_page, sort_keys=True))
-        if template_key in seen_templates:
-            continue
-        seen_templates.add(template_key)
-
-        entry = (parsed, qs, page_param, req_info["headers"])
-        if "levels" in qs and qs["levels"] and any(v.strip() for v in qs["levels"]):
-            specific_templates.append(entry)
-        else:
-            general_templates.append(entry)
-
-    ordered_templates = specific_templates + general_templates
-    print(f"\n[API] {len(ordered_templates)} şablon yoxlanılır...", flush=True)
-
-    for parsed, base_qs, page_param, headers in ordered_templates:
-        qs = {k: list(v) for k, v in base_qs.items()}
-        levels_str = ",".join(qs.get("levels", ["ALL"]))
-        print(f"\n→ Şablon: levels={levels_str}", flush=True)
-
-        page_num = 0
-        seen_page_items = set()
-        empty_streak = 0
-        no_new_streak = 0
-
-        while True:
-            if MAX_PAGES_PER_TEMPLATE > 0 and page_num >= MAX_PAGES_PER_TEMPLATE:
+        items, pagination = extract_list_and_pagination(data)
+        if not items:
+            empty_streak += 1
+            if empty_streak >= 2:
+                print(f"   [{cat_name}] page={page_num}: boş səhifə — bitdi.", flush=True)
                 break
-
-            qs[page_param] = [str(page_num)]
-            target_url = urllib.parse.urlunparse(
-                parsed._replace(query=urllib.parse.urlencode(qs, doseq=True))
-            )
-
-            try:
-                resp = page.context.request.get(target_url, headers=headers, timeout=25000)
-                if not resp.ok:
-                    break
-                data = resp.json()
-            except Exception:
-                break
-
-            items, pagination = extract_list_and_pagination(data)
-            if not items:
-                empty_streak += 1
-                if empty_streak >= 2:
-                    break
-                page_num += 1
-                continue
-
-            empty_streak = 0
-            current_page_nums = tuple(
-                f"{x.get('prefix','')}-{x.get('msisdn','')}"
-                for x in items if isinstance(x, dict)
-            )
-            if page_num >= 2 and all(n in seen_page_items for n in current_page_nums if n != "-"):
-                break
-
-            for n in current_page_nums:
-                if n != "-":
-                    seen_page_items.add(n)
-
-            before = len(found)
-            parse_items(data, found)
-            added = len(found) - before
-
-            if added == 0 and page_num >= 2:
-                no_new_streak += 1
-            else:
-                no_new_streak = 0
-
-            if page_num % 25 == 0 or added > 0:
-                print(
-                    f"   page={page_num}: items={len(items)}, yeni={added}, cəmi={len(found)}",
-                    flush=True,
-                )
-
-            # Ardıcıl 10 səhifədə heç bir yeni unikal nömrə gəlmirsə dayan
-            if no_new_streak >= 10:
-                print(f"   page={page_num}: yeni nömrə bitdi — şablon tamamlandı.", flush=True)
-                break
-
-            if pagination.get("has_next") is False:
-                break
-
             page_num += 1
+            continue
+
+        empty_streak = 0
+        current_page_nums = tuple(
+            f"{x.get('prefix','')}-{x.get('msisdn','')}"
+            for x in items if isinstance(x, dict)
+        )
+        if page_num >= 2 and all(n in seen_page_items for n in current_page_nums if n != "-"):
+            print(f"   [{cat_name}] page={page_num}: təkrar səhifə — bitdi.", flush=True)
+            break
+
+        for n in current_page_nums:
+            if n != "-":
+                seen_page_items.add(n)
+
+        before = len(found)
+        parse_items(data, found)
+        added = len(found) - before
+
+        if added == 0 and page_num >= 2:
+            no_new_streak += 1
+        else:
+            no_new_streak = 0
+
+        if page_num % 20 == 0 or added > 0:
+            total_p = pagination.get("total_page", "?")
+            print(
+                f"   [{cat_name}] page={page_num}/{total_p}: gələn={len(items)}, yeni={added}, cəmi={len(found)}",
+                flush=True,
+            )
+
+        if no_new_streak >= 8:
+            print(f"   [{cat_name}] page={page_num}: yeni nömrə bitdi.", flush=True)
+            break
+
+        if pagination.get("has_next") is False:
+            print(f"   [{cat_name}] page={page_num}: has_next=False — bitdi.", flush=True)
+            break
+
+        page_num += 1
 
 
 def github_request(method: str, url: str, token: str, payload: Optional[dict] = None) -> Optional[dict]:
@@ -336,7 +318,7 @@ def main():
     categories = get_target_categories(MODE)
     url = f"{BASE_URL}?tab=esim"
     found = {}
-    captured_requests = []
+    captured_categories = []
 
     print(f"Rejim: {MODE} | Kateqoriyalar: {', '.join(categories)}", flush=True)
     print(f"eSIM bazası yığılır: {url}", flush=True)
@@ -353,32 +335,32 @@ def main():
         )
         page = context.new_page()
 
-        def handle_response(response):
-            try:
-                ct = response.headers.get("content-type", "")
-                if "application/json" not in ct:
-                    return
-                url_lower = response.url.lower()
-                if "msisdn" not in url_lower and "number" not in url_lower:
-                    return
-                captured_requests.append({
-                    "url": response.url,
-                    "headers": response.request.headers,
-                })
-                parse_items(response.json(), found)
-            except Exception:
-                pass
-
-        page.on("response", handle_response)
         print("Səhifə açılır...", flush=True)
         page.goto(url, wait_until="networkidle", timeout=60000)
         page.wait_for_timeout(2000)
 
-        for cat in categories:
-            if click_category(page, cat):
-                print(f"  Kateqoriya tutuldu: {cat} (hazırkı unikal: {len(found)})", flush=True)
+        # İlk açılışda Platin artıq seçili ola bilər: əvvəl başqa bir kateqoriyaya (məs. Qızıl)
+        # toxunub sonra Platin-ə basırıq ki, Platin-in də `levels=...` sorğusu 100% tutulsun.
+        if "Platin" in categories:
+            try:
+                qizil_btn = page.locator("button:has-text('Qızıl'), [role='tab']:has-text('Qızıl')").first
+                if qizil_btn.count() > 0:
+                    qizil_btn.click(timeout=4000)
+                    page.wait_for_timeout(800)
+            except Exception:
+                pass
 
-        fetch_all_pages_for_templates(page, captured_requests, found, MODE)
+        for cat in categories:
+            info = click_and_capture_category(page, cat, found)
+            if info:
+                captured_categories.append(info)
+                print(f"  ✓ Kateqoriya tutuldu: {cat} (ilk səhifə ilə cəmi: {len(found)})", flush=True)
+            else:
+                print(f"  ! Kateqoriya sorğusu tutulmadı: {cat}", flush=True)
+
+        for req_info in captured_categories:
+            fetch_category_all_pages(page, req_info, found)
+
         browser.close()
 
     grouped = {}
