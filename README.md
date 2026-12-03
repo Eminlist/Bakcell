@@ -27,6 +27,6 @@ MIN_PRICE=3 MODE=all python bakcell.py
 ```
 
 - Hər run seçilmiş kateqoriyaların fayllarını **tam əvəz edir**: saytda olmayan nömrələr silinir.
-- Eyni nömrə iki kateqoriyada çıxsa, yüksək qiymətli qalır.
+- Eyni nömrə iki kateqoriyada çıxsa, **ən ucuz** qiymətli qalır. Təkrarlar `Number/Dublikat.json`-da qeyd olunur: `number`, `kept` (qalan kateqoriya), `price`, `also` (digər kateqoriyalar və qiymətləri), `diff` (qiymət fərqi).
 - API səhifəsi alınmasa run xəta ilə dayanır və heç nə silinmir.
 - 6 saatlıq limit yaxınlaşanda irəliləyiş `state/scrape_state.json`-a yazılır, workflow özünü yenidən işə salıb qaldığı yerdən davam edir.

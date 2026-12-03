@@ -33,9 +33,10 @@ MAX_RUNTIME = int(os.getenv("MAX_RUNTIME_MIN", "330")) * 60
 BASE_URL = "https://bakcell.com/number-sale"
 API_URL = "https://esim.bakcell.com/api/number-discovery/stock/msisdn/level/organization"
 PAGE_SIZE = 50
+DUP_FILE = "Dublikat.json"
 START = time.time()
 
-# Order = priority when the same number shows up in two categories (equal price).
+# Order = priority when the same number shows up in two categories at an equal price.
 CATEGORY_LEVELS = {
     "Platin": "1,7",
     "Qızıl": "2,8",
@@ -322,12 +323,30 @@ def set_output(key: str, value: str) -> None:
 
 
 def finalize(done: dict, categories: list[str], repo: Repo) -> None:
-    """Cross-category dedupe (keep highest price), write Number/<Category>.json, drop stale files."""
+    """Cross-category dedupe (keep cheapest), write Number/<Category>.json + Dublikat.json, drop stale files."""
     best: dict = {}
+    seen: dict = {}
     for cat in categories:  # priority order
         for number, price in done[cat].items():
-            if number not in best or price > best[number][0]:
+            seen.setdefault(number, []).append((cat, price))
+            if number not in best or price < best[number][0]:
                 best[number] = (price, cat)
+
+    dups = []
+    for number, where in sorted(seen.items()):
+        if len(where) > 1:
+            price, kept = best[number]
+            prices = [p for _, p in where]
+            dups.append({
+                "number": number,
+                "kept": kept,
+                "price": clean_price(price),
+                "also": [{"category": c, "price": clean_price(p)} for c, p in where if c != kept],
+                "diff": clean_price(max(prices) - min(prices)),
+            })
+    write_json_local(os.path.join(OUT_DIR, DUP_FILE), dups)
+    repo.put(f"{OUT_DIR}/{DUP_FILE}", dups, f"Sync {OUT_DIR}/{DUP_FILE} ({len(dups)} duplicates)")
+    print(f"  ✓ {DUP_FILE} → {len(dups)} təkrar nömrə", flush=True)
 
     print(f"\n{'='*50}\nCəmi unikal nömrə (≥ {MIN_PRICE:g}): {len(best)}\n{'='*50}", flush=True)
     for cat in categories:
@@ -339,7 +358,7 @@ def finalize(done: dict, categories: list[str], repo: Repo) -> None:
         repo.put(f"{OUT_DIR}/{cat}.json", rows, f"Sync {OUT_DIR}/{cat}.json ({len(rows)} numbers)")
         print(f"  ✓ {cat}.json → {len(rows)} nömrə", flush=True)
 
-    known = {f"{c}.json" for c in CATEGORY_LEVELS}
+    known = {f"{c}.json" for c in CATEGORY_LEVELS} | {DUP_FILE}
     if os.path.isdir(OUT_DIR):
         for name in os.listdir(OUT_DIR):
             if name.endswith(".json") and name not in known:
