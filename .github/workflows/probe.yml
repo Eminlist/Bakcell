@@ -10,6 +10,10 @@ jobs:
   probe:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -28,3 +32,5 @@ jobs:
       - if: steps.pw-cache.outputs.cache-hit == 'true'
         run: playwright install-deps chromium
       - run: python probe.py
+        env:
+          SHARD: ${{ matrix.shard }}
