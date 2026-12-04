@@ -43,7 +43,12 @@ PAUSE_SEC = int(os.getenv("PAUSE_SEC", "60"))
 BASE_URL = "https://bakcell.com/number-sale"
 API_URL = "https://esim.bakcell.com/api/number-discovery/stock/msisdn/level/organization"
 PAGE_SIZE = 50
-STATE_VERSION = 2
+STATE_VERSION = 3
+INDEX_FILE = os.getenv("INDEX_FILE", "data/sade_index.json.gz")
+FULL = os.getenv("FULL", "false").strip().lower() == "true"
+FULL_REFRESH_DAYS = 28
+ROOT = "*" * 7
+ALWAYS_DEPTH = int(os.getenv("ALWAYS_DEPTH", "4"))  # nodes this shallow are always re-read (sale + new number can cancel out)
 DUP_FILE = "Dublikat.json"
 START = time.time()
 STATS = {"pages": 0, "fallback": 0}
@@ -240,47 +245,71 @@ def fetch_patterns(page, tpl, patterns: list) -> dict:
     return res
 
 
-def crawl(page, tpl, queue: list, sink, stats: dict, checkpoint=None, deadline=True) -> bool:
-    """Splits the number space by prefix ("3******" -> "33*****" ...) until a pattern holds <= 50 numbers.
-    The site's plain paging overlaps and misses numbers; one page of a small pattern is complete.
+def crawl(page, tpl, queue: list, sink, stats: dict, index: dict, purge: list, shrunk: list,
+          checkpoint=None, deadline=True) -> bool:
+    """Walks the number space by prefix ("3******" -> "33*****" ...) until a pattern holds <= 50 numbers
+    (the site's plain paging overlaps and misses numbers; one page of a small pattern is complete).
+    queue items are [pattern, old_total]; a node whose total equals the stored one is skipped with its whole
+    subtree. Re-read leaves are reported through sink(); `purge` lists patterns whose old numbers must go.
     Returns True when the queue is empty, False when stopped by the time limit."""
     batch = WORKERS * 40
     n_batches = 0
     while queue:
         if deadline and time.time() - START > MAX_RUNTIME:
             return False
-        pats = [queue.pop() for _ in range(min(batch, len(queue)))]
-        results = fetch_patterns(page, tpl, pats)
-        for p in pats:
+        take = [queue.pop() for _ in range(min(batch, len(queue)))]
+        results = fetch_patterns(page, tpl, [p for p, _ in take])
+        for p, old in take:
             data = results[p]
             items, pag = extract_list_and_pagination(data)
             total = pag.get("total")
             if not isinstance(total, int):
                 total = len(items)
-            if stats.get("root_total") is None and p == "*" * NUMBER_LEN:
+            if p == ROOT:
                 stats["root_total"] = total
-            if total == 0:
-                continue
+            index[p] = total
             depth = len(p.rstrip("*"))
-            if (total <= PAGE_SIZE and len(items) >= total) or depth >= NUMBER_LEN:
+            is_leaf = (total <= PAGE_SIZE and len(items) >= total) or depth >= NUMBER_LEN
+            if old is not None and old == total and (is_leaf or depth > ALWAYS_DEPTH):
+                continue  # unchanged subtree
+            if old is not None and old > PAGE_SIZE and (total <= PAGE_SIZE or depth >= NUMBER_LEN):
+                shrunk.append(p)  # was internal, now a leaf: forget old children
+            if total == 0:
+                purge.append(p)
+                continue
+            if is_leaf:
                 if depth >= NUMBER_LEN and total > len(items):
                     stats["incomplete"] = stats.get("incomplete", 0) + 1
+                purge.append(p)
                 sink(data)
                 stats["leaves"] = stats.get("leaves", 0) + 1
                 stats["leaf_total"] = stats.get("leaf_total", 0) + total
             else:
+                if old is not None and old <= PAGE_SIZE:
+                    purge.append(p)  # was a leaf, now splits
                 for d in "0123456789":
-                    queue.append(p[:depth] + d + "*" * (NUMBER_LEN - depth - 1))
+                    child = p[:depth] + d + "*" * (NUMBER_LEN - depth - 1)
+                    queue.append([child, index.get(child)])
         n_batches += 1
         if checkpoint and n_batches % 25 == 0:
             checkpoint()
     return True
 
 
+def drop_descendants(index: dict, shrunk: list) -> None:
+    if not shrunk:
+        return
+    prefixes = {p.rstrip("*") for p in shrunk}
+    for key in list(index):
+        d = key.rstrip("*")
+        if any(d[:k] in prefixes for k in range(1, len(d))):
+            del index[key]
+
+
 def scrape_category(page, cat: str, tpl) -> dict:
     found: dict = {}
     stats: dict = {}
-    crawl(page, tpl, ["*" * NUMBER_LEN], lambda d: parse_items(d, found), stats, deadline=False)
+    crawl(page, tpl, [[ROOT, None]], lambda d: parse_items(d, found), stats, {}, [], [], deadline=False)
     print(f"   {cat}: saytda {stats.get('root_total', '?')}, yarpaq={stats.get('leaves', 0)}, "
           f"toplanan={stats.get('leaf_total', 0)}, tam alınmayan={stats.get('incomplete', 0)}", flush=True)
     return found
@@ -316,8 +345,8 @@ def github_request(method: str, url: str, token: str, payload: Optional[dict] = 
             time.sleep(5 * (attempt + 1))
 
 
-def git_blob_sha(text: str) -> str:
-    data = text.encode("utf-8")
+def git_blob_sha(text) -> str:
+    data = text if isinstance(text, bytes) else text.encode("utf-8")
     return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
 
 
@@ -338,6 +367,21 @@ class Output:
         if not isinstance(entries, list):
             return {}
         return {e["name"]: e["sha"] for e in entries if e.get("type") == "file"}
+
+    def put_bytes(self, path: str, data: bytes, message: str) -> None:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(data)
+        if not self.remote:
+            return
+        folder, name = os.path.dirname(path), os.path.basename(path)
+        sha = self._listing(folder).get(name)
+        if sha == git_blob_sha(data):
+            return
+        body = {"message": message, "content": base64.b64encode(data).decode("ascii"), "branch": self.branch}
+        if sha:
+            body["sha"] = sha
+        github_request("PUT", self._url(path), self.token, body)
 
     def has_files(self, folder: str) -> bool:
         if self.remote:
@@ -425,7 +469,8 @@ def load_state() -> tuple[dict, dict]:
         except (OSError, ValueError) as e:
             print(f"State oxunmadı ({e}) — sıfırdan başlanır.", flush=True)
     return {"v": STATE_VERSION, "mode": MODE, "min_price": MIN_PRICE, "done": {}, "simple_queue": None,
-            "stats": {}}, {"nums": array("I"), "prices": array("I")}
+            "stats": {}, "index": None, "purge": [], "shrunk": [], "built": None,
+            "incremental": False}, {"nums": array("I"), "prices": array("I")}
 
 
 def set_output(key: str, value: str) -> None:
@@ -436,6 +481,74 @@ def set_output(key: str, value: str) -> None:
 
 
 # ------------------------------------------------------------- "Sadə" scrape ----
+def load_index() -> tuple[dict, Optional[float]]:
+    """Stored node totals of the previous crawl (empty -> full crawl)."""
+    if FULL or not os.path.exists(INDEX_FILE):
+        return {}, None
+    try:
+        with gzip.open(INDEX_FILE, "rt", encoding="utf-8") as f:
+            d = json.load(f)
+        built = d.get("built", 0)
+        if time.time() - built > FULL_REFRESH_DAYS * 86400:
+            print("İndeks 28 gündən köhnədir — tam yoxlama.", flush=True)
+            return {}, None
+        return d["nodes"], built
+    except (OSError, ValueError, KeyError):
+        return {}, None
+
+
+def save_index(index: dict, built: float, out: Output) -> None:
+    raw = json.dumps({"built": built, "nodes": index}, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    out.put_bytes(INDEX_FILE, gzip.compress(raw, mtime=0), "Update Sadə index")
+
+
+SIMPLE_NAME = re.compile(r"^(?:([0-9.]+)_)?(0(?:55|99))_([0-9]{2})\.json$")
+
+
+def read_existing_simple() -> dict:
+    """{price: set(int)} from the checked-out Number/Simple files."""
+    groups: dict = {}
+    folder = os.path.join(OUT_DIR, "Simple")
+    if not os.path.isdir(folder):
+        return groups
+    for name in os.listdir(folder):
+        m = SIMPLE_NAME.match(name)
+        if not m:
+            continue
+        price = float(m.group(1)) if m.group(1) else float(SIMPLE_PRICE)
+        with open(os.path.join(folder, name), encoding="utf-8") as f:
+            groups.setdefault(price, set()).update(num_to_int(x) for x in json.load(f))
+    return groups
+
+
+def purged(n: int, prefixes: set) -> bool:
+    msisdn = f"{n:09d}"[2:]
+    return any(msisdn[:k] in prefixes for k in range(1, 8))
+
+
+def simple_final_groups(simple: dict, st: dict) -> dict:
+    fresh = simple_by_price(simple)
+    if not st["incremental"]:
+        return fresh
+    existing = read_existing_simple()
+    prefixes = {p.rstrip("*") for p in st["purge"]}
+    old_total = sum(len(v) for v in existing.values())
+    merged: dict = {}
+    for price, nums in existing.items():
+        merged[price] = set() if "" in prefixes else {n for n in nums if not purged(n, prefixes)}
+    for price, nums in fresh.items():
+        merged.setdefault(price, set()).update(nums)
+    seen: set = set()
+    for price in sorted(merged):
+        merged[price] -= seen
+        seen |= merged[price]
+    new_total = len(seen)
+    print(f"   Sadə fərq: köhnə={old_total}, yeni={new_total}, yenidən oxunan nömrə={len(simple["nums"])}", flush=True)
+    if old_total and new_total < old_total * 0.5:
+        raise SystemExit("XƏTA: Sadə siyahı 50%-dən çox azalır — şübhəli, heç nə silinmədi.")
+    return merged
+
+
 def publish_partial(simple: dict, out: Output) -> None:
     """First full build only: write what has been collected so far (page order, append-only chunks)."""
     default = SIMPLE_PRICE * 100
@@ -450,15 +563,23 @@ def publish_partial(simple: dict, out: Output) -> None:
 
 def scrape_simple(page, tpl, st: dict, simple: dict, out: Output) -> bool:
     """Returns True when finished, False when stopped because of the time limit."""
+    if st["index"] is None:  # fresh start: load the stored totals of the previous crawl
+        old, built = load_index()
+        st["index"] = dict(old)
+        st["incremental"] = bool(old)
+        st["built"] = built or time.time()
+        print(f"   Rejim: {'artımlı (yalnız dəyişənlər)' if old else 'tam yoxlama'} | indeks: {len(old)} düyün", flush=True)
     if "partial_ok" not in st:  # decided once per build
-        st["partial_ok"] = not out.has_files(os.path.join(OUT_DIR, "Simple"))
-        print(f"   Saatlıq yarımçıq yazma: {'bəli (ilk tam yığım)' if st['partial_ok'] else 'xeyr (tam siyahı artıq var)'}", flush=True)
+        st["partial_ok"] = not st["incremental"] and not out.has_files(os.path.join(OUT_DIR, "Simple"))
+        print(f"   Saatlıq yarımçıq yazma: {'bəli (ilk tam yığım)' if st['partial_ok'] else 'xeyr'}", flush=True)
+    index = st["index"]
     if st["simple_queue"] is None:
-        st["simple_queue"] = ["*" * NUMBER_LEN]
+        st["simple_queue"] = [[ROOT, index.get(ROOT)]]
     queue = st["simple_queue"]
     stats = st["stats"]
     last_publish = [time.time()]
     last_log = [time.time()]
+    last_save = [time.time()]
 
     def sink(data):
         tmp: dict = {}
@@ -468,7 +589,9 @@ def scrape_simple(page, tpl, st: dict, simple: dict, out: Output) -> bool:
             simple["prices"].append(int(round(price * 100)))
 
     def checkpoint():
-        save_state(st, simple)
+        if time.time() - last_save[0] > 300:
+            save_state(st, simple)
+            last_save[0] = time.time()
         if time.time() - last_log[0] > 300:
             last_log[0] = time.time()
             elapsed = (time.time() - START) / 60
@@ -481,9 +604,14 @@ def scrape_simple(page, tpl, st: dict, simple: dict, out: Output) -> bool:
             time.sleep(max(0, PAUSE_SEC - (time.time() - t0)))
             last_publish[0] = time.time()
 
-    finished = crawl(page, tpl, queue, sink, stats, checkpoint)
+    finished = crawl(page, tpl, queue, sink, stats, index, st["purge"], st["shrunk"], checkpoint)
     if not finished and st.get("partial_ok"):
         publish_partial(simple, out)
+    if finished:
+        drop_descendants(index, st["shrunk"])
+        st["shrunk"] = []
+        if index.get(ROOT) == 0:
+            raise SystemExit("XƏTA: Sadə üçün 0 nömrə göründü. Saytdan/API-dən xəta ola bilər — heç nə silinmədi.")
     save_state(st, simple)
     print(f"   Sadə: yarpaq={stats.get('leaves', 0)}, toplanan={stats.get('leaf_total', 0)}, "
           f"saytda={stats.get('root_total', '?')}, tam alınmayan={stats.get('incomplete', 0)}", flush=True)
@@ -548,11 +676,13 @@ def finalize(done: dict, prem_cats: list, groups: Optional[dict], out: Output) -
     if groups is not None:
         sfiles: dict = {}
         for price, nums in sorted(groups.items()):
-            ordered = sorted(nums)
             prefix = "" if price == SIMPLE_PRICE else f"{clean_price(price)}_"
-            for k in range(0, len(ordered), SIMPLE_CHUNK):
-                chunk = [int_to_num(i) for i in ordered[k:k + SIMPLE_CHUNK]]
-                sfiles[f"{prefix}{k // SIMPLE_CHUNK + 1}.json"] = json.dumps(chunk, ensure_ascii=False, separators=(",", ":"))
+            buckets: dict = {}
+            for i in sorted(nums):
+                d = f"{i:09d}"
+                buckets.setdefault(f"0{d[0:2]}_{d[2:4]}", []).append(int_to_num(i))
+            for key, lst in buckets.items():
+                sfiles[f"{prefix}{key}.json"] = json.dumps(lst, ensure_ascii=False, separators=(",", ":"))
         total = sum(len(g) for g in groups.values())
         print(f"\n  Sadə: {total} nömrə → {len(sfiles)} fayl", flush=True)
         out.sync_folder(os.path.join(OUT_DIR, "Simple"), sfiles, purge=lambda n: True)
@@ -618,11 +748,13 @@ def main():
         set_output("incomplete", "true")
         return
 
-    groups = simple_by_price(simple) if do_simple else None
+    groups = simple_final_groups(simple, st) if do_simple else None
     count = sum(len(v) for v in done.values()) + (sum(len(g) for g in groups.values()) if groups else 0)
     if count == 0 or (do_simple and not groups):
         raise SystemExit("XƏTA: nömrə tapılmadı. Saytdan/API-dən xəta ola bilər — heç nə silinmədi.")
     finalize(done, prem_cats, groups, out)
+    if do_simple:
+        save_index(st["index"], st["built"], out)
     shutil.rmtree(STATE_DIR, ignore_errors=True)
     set_output("incomplete", "false")
 
