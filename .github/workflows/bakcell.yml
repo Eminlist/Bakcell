@@ -1,6 +1,8 @@
 name: Bakcell Nömrə Skraper
 
 on:
+  schedule:
+    - cron: '23 2 * * *'   # every day 06:23 Baku time
   workflow_dispatch:
     inputs:
       mode:
@@ -16,6 +18,10 @@ on:
         description: 'Minimum qiymət (₼), maksimum limitsizdir'
         required: true
         default: '3'
+      full:
+        description: 'Artımlı yox, tam yoxlama (indeksi sıfırla)'
+        type: boolean
+        default: false
       resume:
         description: 'Yarımçıq run-u davam etdir (limitdən sonra avtomatik true olur)'
         type: boolean
@@ -26,7 +32,29 @@ permissions:
   actions: write
 
 jobs:
+  gate:
+    runs-on: ubuntu-latest
+    outputs:
+      go: ${{ steps.check.outputs.go }}
+    steps:
+      - name: Skip a scheduled run while another run is active
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" != "schedule" ]; then echo "go=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          others=0
+          for st in in_progress queued; do
+            n=$(gh api "repos/${{ github.repository }}/actions/workflows/bakcell.yml/runs?status=$st" \
+                --jq "[.workflow_runs[] | select(.id != ${{ github.run_id }})] | length")
+            others=$((others + n))
+          done
+          if [ "$others" -gt 0 ]; then echo "Başqa run işləyir — gündəlik run keçildi."; echo "go=false" >> "$GITHUB_OUTPUT"
+          else echo "go=true" >> "$GITHUB_OUTPUT"; fi
+
   scrape:
+    needs: gate
+    if: needs.gate.outputs.go == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 360
 
@@ -63,15 +91,16 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: state
-          key: scrape-state-${{ github.event.inputs.mode }}-${{ github.event.inputs.min_price }}-none
-          restore-keys: scrape-state-${{ github.event.inputs.mode }}-${{ github.event.inputs.min_price }}-
+          key: scrape-state-${{ github.event.inputs.mode || 'all' }}-${{ github.event.inputs.min_price || '3' }}-none
+          restore-keys: scrape-state-${{ github.event.inputs.mode || 'all' }}-${{ github.event.inputs.min_price || '3' }}-
 
       - name: Run scraper
         id: scrape
         env:
-          MODE: ${{ github.event.inputs.mode }}
-          MIN_PRICE: ${{ github.event.inputs.min_price }}
+          MODE: ${{ github.event.inputs.mode || 'all' }}
+          MIN_PRICE: ${{ github.event.inputs.min_price || '3' }}
           RESUME: ${{ github.event.inputs.resume }}
+          FULL: ${{ github.event.inputs.full }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPO: ${{ github.repository }}
           GITHUB_BRANCH: ${{ github.ref_name }}
@@ -82,7 +111,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: state
-          key: scrape-state-${{ github.event.inputs.mode }}-${{ github.event.inputs.min_price }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: scrape-state-${{ github.event.inputs.mode || 'all' }}-${{ github.event.inputs.min_price || '3' }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Restart to continue (6 hour limit)
         if: steps.scrape.outputs.incomplete == 'true'
@@ -90,6 +119,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh workflow run bakcell.yml --ref "${{ github.ref_name }}" \
-            -f mode="${{ github.event.inputs.mode }}" \
-            -f min_price="${{ github.event.inputs.min_price }}" \
+            -f mode="${{ github.event.inputs.mode || 'all' }}" \
+            -f min_price="${{ github.event.inputs.min_price || '3' }}" \
             -f resume=true
