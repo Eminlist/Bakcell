@@ -36,7 +36,7 @@ SIMPLE_CHUNK = int(os.getenv("SIMPLE_CHUNK", "300000"))
 SIMPLE_PRICE = 3
 MODE = os.getenv("MODE", "premium").strip().lower()
 RESUME = os.getenv("RESUME", "false").strip().lower() == "true"
-WORKERS = max(1, int(os.getenv("WORKERS", "6")))
+WORKERS = max(1, int(os.getenv("WORKERS", "12")))
 MAX_RUNTIME = int(os.getenv("MAX_RUNTIME_MIN", "330")) * 60
 CHECKPOINT_PAGES = 2000
 BASE_URL = "https://bakcell.com/number-sale"
@@ -44,6 +44,7 @@ API_URL = "https://esim.bakcell.com/api/number-discovery/stock/msisdn/level/orga
 PAGE_SIZE = 50
 DUP_FILE = "Dublikat.json"
 START = time.time()
+STATS = {"pages": 0, "fallback": 0}
 
 ENGLISH = {"Platin": "Platinum", "Qızıl": "Gold", "Titan": "Titanium", "Gümüş": "Silver",
            "Bürünc": "Bronze", "Xrom": "Chrome", "Dəmir": "Iron", "Sadə": "Simple"}
@@ -396,8 +397,10 @@ def fetch_window(page, tpl, pages: list) -> dict:
         with cf.ThreadPoolExecutor(max_workers=WORKERS) as pool:
             for n, data in zip(pages, pool.map(lambda x: fetch_http(tpl, x), pages)):
                 results[n] = data
+    STATS["pages"] += len(pages)
     for n in pages:
         if results.get(n) is None:
+            STATS["fallback"] += 1
             for attempt in range(5):
                 try:
                     results[n] = fetch_pw(page, tpl, n)
@@ -445,7 +448,8 @@ def scrape_simple(page, tpl, st: dict, simple: dict) -> bool:
             save_state(st, simple)
             last_ckpt = st["simple_next"]
             elapsed = (time.time() - START) / 60
-            print(f"   Sadə: page={st['simple_next']}/{total} | nömrə={len(simple['nums'])} | {elapsed:.0f} dəq", flush=True)
+            print(f"   Sadə: page={st['simple_next']}/{total} | nömrə={len(simple['nums'])} | {elapsed:.0f} dəq | "
+                  f"paralel alınmayan: {STATS['fallback']}/{STATS['pages']}", flush=True)
     return True
 
 
