@@ -29,7 +29,6 @@ from typing import Optional
 from playwright.sync_api import sync_playwright
 
 MIN_PRICE = float(os.getenv("MIN_PRICE", "3"))
-MAX_PAGES = int(os.getenv("MAX_PAGES_PER_TEMPLATE", "1000"))
 OUT_DIR = os.getenv("OUT_DIR", "Number")
 STATE_DIR = os.getenv("STATE_DIR", "state")
 SIMPLE_CHUNK = int(os.getenv("SIMPLE_CHUNK", "300000"))
@@ -44,6 +43,7 @@ PAUSE_SEC = int(os.getenv("PAUSE_SEC", "60"))
 BASE_URL = "https://bakcell.com/number-sale"
 API_URL = "https://esim.bakcell.com/api/number-discovery/stock/msisdn/level/organization"
 PAGE_SIZE = 50
+STATE_VERSION = 2
 DUP_FILE = "Dublikat.json"
 START = time.time()
 STATS = {"pages": 0, "fallback": 0}
@@ -206,43 +206,83 @@ def fetch_http(tpl, n: int):
     return None
 
 
+NUMBER_LEN = 7  # digits of the msisdn that the "number" pattern filter covers
+
+
+def with_number(tpl, pattern: str):
+    parsed, qs, page_param, headers = tpl
+    q = {k: list(v) for k, v in qs.items()}
+    q["number"] = [pattern]
+    return (parsed, q, page_param, headers)
+
+
+def fetch_patterns(page, tpl, patterns: list) -> dict:
+    """Page 0 of every number pattern: parallel first, failures retried through the browser."""
+    tpls = {p: with_number(tpl, p) for p in patterns}
+    res = {}
+    if WORKERS > 1:
+        with cf.ThreadPoolExecutor(max_workers=WORKERS) as pool:
+            for p, data in zip(patterns, pool.map(lambda x: fetch_http(tpls[x], 0), patterns)):
+                res[p] = data
+    STATS["pages"] += len(patterns)
+    for p in patterns:
+        if res.get(p) is None:
+            STATS["fallback"] += 1
+            for attempt in range(5):
+                try:
+                    res[p] = fetch_pw(page, tpls[p], 0)
+                    break
+                except RuntimeError:
+                    if attempt == 4:
+                        raise
+                    print(f"   {p} alınmadı, 30 san gözlənilir...", flush=True)
+                    time.sleep(30)
+    return res
+
+
+def crawl(page, tpl, queue: list, sink, stats: dict, checkpoint=None, deadline=True) -> bool:
+    """Splits the number space by prefix ("3******" -> "33*****" ...) until a pattern holds <= 50 numbers.
+    The site's plain paging overlaps and misses numbers; one page of a small pattern is complete.
+    Returns True when the queue is empty, False when stopped by the time limit."""
+    batch = WORKERS * 40
+    n_batches = 0
+    while queue:
+        if deadline and time.time() - START > MAX_RUNTIME:
+            return False
+        pats = [queue.pop() for _ in range(min(batch, len(queue)))]
+        results = fetch_patterns(page, tpl, pats)
+        for p in pats:
+            data = results[p]
+            items, pag = extract_list_and_pagination(data)
+            total = pag.get("total")
+            if not isinstance(total, int):
+                total = len(items)
+            if stats.get("root_total") is None and p == "*" * NUMBER_LEN:
+                stats["root_total"] = total
+            if total == 0:
+                continue
+            depth = len(p.rstrip("*"))
+            if (total <= PAGE_SIZE and len(items) >= total) or depth >= NUMBER_LEN:
+                if depth >= NUMBER_LEN and total > len(items):
+                    stats["incomplete"] = stats.get("incomplete", 0) + 1
+                sink(data)
+                stats["leaves"] = stats.get("leaves", 0) + 1
+                stats["leaf_total"] = stats.get("leaf_total", 0) + total
+            else:
+                for d in "0123456789":
+                    queue.append(p[:depth] + d + "*" * (NUMBER_LEN - depth - 1))
+        n_batches += 1
+        if checkpoint and n_batches % 25 == 0:
+            checkpoint()
+    return True
+
+
 def scrape_category(page, cat: str, tpl) -> dict:
     found: dict = {}
-    data0 = fetch_pw(page, tpl, 0)
-    items, pag = extract_list_and_pagination(data0)
-    parse_items(data0, found)
-    total_page = pag.get("total_page")
-    print(f"   {cat}: total≈{pag.get('total', '?')} | total_page={total_page or '?'}", flush=True)
-
-    if isinstance(total_page, int) and total_page > 1:
-        if total_page > MAX_PAGES:
-            raise RuntimeError(f"{cat}: total_page={total_page} > MAX_PAGES_PER_TEMPLATE={MAX_PAGES}")
-        numbers = list(range(1, total_page))
-        results = {}
-        if WORKERS > 1:
-            with cf.ThreadPoolExecutor(max_workers=WORKERS) as pool:
-                for n, data in zip(numbers, pool.map(lambda x: fetch_http(tpl, x), numbers)):
-                    results[n] = data
-        failed = [n for n in numbers if results.get(n) is None]
-        if failed and WORKERS > 1:
-            print(f"   {len(failed)} səhifə paralel alınmadı, ardıcıl təkrar...", flush=True)
-        for n in failed:
-            results[n] = fetch_pw(page, tpl, n)
-        for n in numbers:
-            parse_items(results[n], found)
-    elif items and pag.get("has_next") is not False:
-        n, seen = 1, set()
-        while n <= MAX_PAGES:
-            data = fetch_pw(page, tpl, n)
-            its, pg = extract_list_and_pagination(data)
-            ids = {f"{x.get('prefix','')}-{x.get('msisdn','')}" for x in its if isinstance(x, dict)}
-            if not its or ids <= seen:
-                break
-            seen |= ids
-            parse_items(data, found)
-            if pg.get("has_next") is False:
-                break
-            n += 1
+    stats: dict = {}
+    crawl(page, tpl, ["*" * NUMBER_LEN], lambda d: parse_items(d, found), stats, deadline=False)
+    print(f"   {cat}: saytda {stats.get('root_total', '?')}, yarpaq={stats.get('leaves', 0)}, "
+          f"toplanan={stats.get('leaf_total', 0)}, tam alınmayan={stats.get('incomplete', 0)}", flush=True)
     return found
 
 
@@ -363,14 +403,13 @@ def save_state(st: dict, simple: dict) -> None:
 
 
 def load_state() -> tuple[dict, dict]:
-    st = {"mode": MODE, "min_price": MIN_PRICE, "done": {}, "simple_next": 0}
-    simple = {"nums": array("I"), "prices": array("I")}
     path = state_path("progress.json")
     if RESUME and os.path.exists(path):
         try:
             with open(path, encoding="utf-8") as f:
                 old = json.load(f)
-            if old.get("mode") == MODE and old.get("min_price") == MIN_PRICE:
+            if old.get("v") == STATE_VERSION and old.get("mode") == MODE and old.get("min_price") == MIN_PRICE:
+                simple = {"nums": array("I"), "prices": array("I")}
                 st = old
                 for key, fname in (("nums", "simple_nums.bin"), ("prices", "simple_prices.bin")):
                     p = state_path(fname)
@@ -379,14 +418,14 @@ def load_state() -> tuple[dict, dict]:
                             simple[key].frombytes(f.read())
                 if len(simple["nums"]) != len(simple["prices"]):
                     raise ValueError("state arrays mismatch")
-                print(f"Davam edilir: hazır = {list(st['done'])}, Sadə səhifə = {st['simple_next']}, "
+                print(f"Davam edilir: hazır = {list(st['done'])}, Sadə növbə = {len(st['simple_queue'] or [])}, "
                       f"Sadə nömrə = {len(simple['nums'])}", flush=True)
                 return st, simple
             print("State fərqli rejim/qiymət üçündür — sıfırdan başlanır.", flush=True)
         except (OSError, ValueError) as e:
             print(f"State oxunmadı ({e}) — sıfırdan başlanır.", flush=True)
-    return {"mode": MODE, "min_price": MIN_PRICE, "done": {}, "simple_next": 0}, \
-        {"nums": array("I"), "prices": array("I")}
+    return {"v": STATE_VERSION, "mode": MODE, "min_price": MIN_PRICE, "done": {}, "simple_queue": None,
+            "stats": {}}, {"nums": array("I"), "prices": array("I")}
 
 
 def set_output(key: str, value: str) -> None:
@@ -397,29 +436,6 @@ def set_output(key: str, value: str) -> None:
 
 
 # ------------------------------------------------------------- "Sadə" scrape ----
-def fetch_window(page, tpl, pages: list) -> dict:
-    """Fetch many pages: parallel first, failures retried through the browser (with pauses)."""
-    results = {}
-    if WORKERS > 1:
-        with cf.ThreadPoolExecutor(max_workers=WORKERS) as pool:
-            for n, data in zip(pages, pool.map(lambda x: fetch_http(tpl, x), pages)):
-                results[n] = data
-    STATS["pages"] += len(pages)
-    for n in pages:
-        if results.get(n) is None:
-            STATS["fallback"] += 1
-            for attempt in range(5):
-                try:
-                    results[n] = fetch_pw(page, tpl, n)
-                    break
-                except RuntimeError:
-                    if attempt == 4:
-                        raise
-                    print(f"   page={n} alınmadı, 30 san gözlənilir...", flush=True)
-                    time.sleep(30)
-    return results
-
-
 def publish_partial(simple: dict, out: Output) -> None:
     """First full build only: write what has been collected so far (page order, append-only chunks)."""
     default = SIMPLE_PRICE * 100
@@ -434,54 +450,44 @@ def publish_partial(simple: dict, out: Output) -> None:
 
 def scrape_simple(page, tpl, st: dict, simple: dict, out: Output) -> bool:
     """Returns True when finished, False when stopped because of the time limit."""
-    data0 = fetch_pw(page, tpl, 0)
-    _, pag = extract_list_and_pagination(data0)
-    total = pag.get("total_page")
-    if not isinstance(total, int):
-        raise RuntimeError("Sadə: total_page tapılmadı")
-    print(f"   Sadə: total≈{pag.get('total', '?')} | total_page={total}", flush=True)
+    if "partial_ok" not in st:  # decided once per build
+        st["partial_ok"] = not out.has_files(os.path.join(OUT_DIR, "Simple"))
+        print(f"   Saatlıq yarımçıq yazma: {'bəli (ilk tam yığım)' if st['partial_ok'] else 'xeyr (tam siyahı artıq var)'}", flush=True)
+    if st["simple_queue"] is None:
+        st["simple_queue"] = ["*" * NUMBER_LEN]
+    queue = st["simple_queue"]
+    stats = st["stats"]
+    last_publish = [time.time()]
+    last_log = [time.time()]
 
-    def add(data):
+    def sink(data):
         tmp: dict = {}
         parse_items(data, tmp)
         for number, price in tmp.items():
             simple["nums"].append(num_to_int(number))
             simple["prices"].append(int(round(price * 100)))
 
-    if "partial_ok" not in st:  # decided once per build (also for state saved by older versions)
-        st["partial_ok"] = not out.has_files(os.path.join(OUT_DIR, "Simple"))
-        print(f"   Saatlıq yarımçıq yazma: {'bəli (ilk tam yığım)' if st['partial_ok'] else 'xeyr (tam siyahı artıq var)'}", flush=True)
-    if st["simple_next"] == 0:
-        add(data0)
-        st["simple_next"] = 1
-    last_publish = time.time()
-    window = WORKERS * 25
-    last_ckpt = st["simple_next"]
-    while st["simple_next"] < total:
-        n = st["simple_next"]
-        if time.time() - START > MAX_RUNTIME:
-            if st.get("partial_ok"):
-                publish_partial(simple, out)
-            save_state(st, simple)
-            return False
-        if st.get("partial_ok") and time.time() - last_publish >= PUBLISH_INTERVAL:
+    def checkpoint():
+        save_state(st, simple)
+        if time.time() - last_log[0] > 300:
+            last_log[0] = time.time()
+            elapsed = (time.time() - START) / 60
+            print(f"   Sadə: toplanan={stats.get('leaf_total', 0)}/{stats.get('root_total', '?')} | "
+                  f"nömrə={len(simple['nums'])} | növbə={len(queue)} | {elapsed:.0f} dəq | "
+                  f"paralel alınmayan: {STATS['fallback']}/{STATS['pages']}", flush=True)
+        if st.get("partial_ok") and time.time() - last_publish[0] >= PUBLISH_INTERVAL:
             t0 = time.time()
             publish_partial(simple, out)
-            save_state(st, simple)
             time.sleep(max(0, PAUSE_SEC - (time.time() - t0)))
-            last_publish = time.time()
-        pages = list(range(n, min(n + window, total)))
-        results = fetch_window(page, tpl, pages)
-        for p in pages:
-            add(results[p])
-        st["simple_next"] = pages[-1] + 1
-        if st["simple_next"] - last_ckpt >= CHECKPOINT_PAGES:
-            save_state(st, simple)
-            last_ckpt = st["simple_next"]
-            elapsed = (time.time() - START) / 60
-            print(f"   Sadə: page={st['simple_next']}/{total} | nömrə={len(simple['nums'])} | {elapsed:.0f} dəq | "
-                  f"paralel alınmayan: {STATS['fallback']}/{STATS['pages']}", flush=True)
-    return True
+            last_publish[0] = time.time()
+
+    finished = crawl(page, tpl, queue, sink, stats, checkpoint)
+    if not finished and st.get("partial_ok"):
+        publish_partial(simple, out)
+    save_state(st, simple)
+    print(f"   Sadə: yarpaq={stats.get('leaves', 0)}, toplanan={stats.get('leaf_total', 0)}, "
+          f"saytda={stats.get('root_total', '?')}, tam alınmayan={stats.get('incomplete', 0)}", flush=True)
+    return finished
 
 
 def simple_by_price(simple: dict) -> dict:
@@ -560,8 +566,7 @@ def main():
     st, simple = load_state()
     done: dict = st["done"]
     todo = [c for c in prem_cats if c not in done]
-    simple_todo = do_simple and (st["simple_next"] == 0 or st.get("simple_total") is None
-                                 or st["simple_next"] < st["simple_total"])
+    simple_todo = do_simple and st["simple_queue"] != []
     print(f"Rejim: {MODE} | Kateqoriyalar: {', '.join(categories)} | paralel: {WORKERS}", flush=True)
 
     finished_simple = not do_simple
@@ -606,9 +611,6 @@ def main():
             if simple_todo:
                 print("\n→ Sadə", flush=True)
                 finished_simple = scrape_simple(page, templates["Sadə"], st, simple, out)
-                if finished_simple:
-                    st["simple_total"] = st["simple_next"]
-                    save_state(st, simple)
             browser.close()
 
     if not finished_simple:
