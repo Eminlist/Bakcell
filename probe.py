@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Speed test: latency per request, parallel failure rate (1/6/12/30 workers)."""
 import concurrent.futures as cf
+import os
 import random
 import time
 
@@ -20,24 +21,15 @@ def main():
         page.wait_for_timeout(2000)
         b.click_category(page, "Bürünc")
         tpl = b.build_templates(captured, {"15,10": "Bürünc"})["Bürünc"]
-        random.seed(7)
-        pats = [f"{random.randrange(1000):03d}****" for _ in range(300)]
-
-        print("\n== sequential via browser (40 requests) ==", flush=True)
+        random.seed(int(os.getenv("SHARD", "0")) + 100)
+        pats = [f"{random.randrange(10000):04d}***" for _ in range(900)]
         t0 = time.time()
-        for pat in pats[:40]:
-            b.fetch_pw(page, b.with_number(tpl, pat), 0)
+        with cf.ThreadPoolExecutor(max_workers=30) as pool:
+            res = list(pool.map(lambda x: b.fetch_http(b.with_number(tpl, x), 0), pats))
         dt = time.time() - t0
-        print(f"{40 / dt:.1f} req/s ({dt / 40 * 1000:.0f} ms each)", flush=True)
-
-        for workers in (1, 6, 12, 30):
-            t0 = time.time()
-            with cf.ThreadPoolExecutor(max_workers=workers) as pool:
-                res = list(pool.map(lambda x: b.fetch_http(b.with_number(tpl, x), 0), pats))
-            dt = time.time() - t0
-            fails = sum(1 for r in res if r is None)
-            print(f"\n== threads={workers}: {len(pats)} requests in {dt:.1f}s = {len(pats) / dt:.1f} req/s, "
-                  f"failed (None) = {fails} ==", flush=True)
+        fails = sum(1 for r in res if r is None)
+        print(f"\n== shard {os.getenv('SHARD')}: threads=30, {len(pats)} requests in {dt:.1f}s = "
+              f"{len(pats) / dt:.1f} req/s, failed = {fails} ==", flush=True)
         browser.close()
 
 
