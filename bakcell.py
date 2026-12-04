@@ -39,6 +39,8 @@ RESUME = os.getenv("RESUME", "false").strip().lower() == "true"
 WORKERS = max(1, int(os.getenv("WORKERS", "12")))
 MAX_RUNTIME = int(os.getenv("MAX_RUNTIME_MIN", "330")) * 60
 CHECKPOINT_PAGES = 2000
+PUBLISH_INTERVAL = int(os.getenv("PUBLISH_MIN", "60")) * 60
+PAUSE_SEC = int(os.getenv("PAUSE_SEC", "60"))
 BASE_URL = "https://bakcell.com/number-sale"
 API_URL = "https://esim.bakcell.com/api/number-discovery/stock/msisdn/level/organization"
 PAGE_SIZE = 50
@@ -297,6 +299,11 @@ class Output:
             return {}
         return {e["name"]: e["sha"] for e in entries if e.get("type") == "file"}
 
+    def has_files(self, folder: str) -> bool:
+        if self.remote:
+            return bool(self._listing(folder))
+        return os.path.isdir(folder) and any(n.endswith(".json") for n in os.listdir(folder))
+
     def sync_folder(self, folder: str, files: dict, purge) -> None:
         """files: {name: text}. purge(name) -> True if an existing file not in `files` must be deleted."""
         os.makedirs(folder, exist_ok=True)
@@ -413,7 +420,19 @@ def fetch_window(page, tpl, pages: list) -> dict:
     return results
 
 
-def scrape_simple(page, tpl, st: dict, simple: dict) -> bool:
+def publish_partial(simple: dict, out: Output) -> None:
+    """First full build only: write what has been collected so far (page order, append-only chunks)."""
+    default = SIMPLE_PRICE * 100
+    nums = [n for n, p in zip(simple["nums"], simple["prices"]) if p == default]
+    files = {}
+    for k in range(0, len(nums), SIMPLE_CHUNK):
+        chunk = [int_to_num(i) for i in nums[k:k + SIMPLE_CHUNK]]
+        files[f"{k // SIMPLE_CHUNK + 1}.json"] = json.dumps(chunk, ensure_ascii=False, separators=(",", ":"))
+    out.sync_folder(os.path.join(OUT_DIR, "Simple"), files, purge=lambda n: False)
+    print(f"   Sadə yarımçıq siyahı yazıldı: {len(nums)} nömrə, {len(files)} fayl", flush=True)
+
+
+def scrape_simple(page, tpl, st: dict, simple: dict, out: Output) -> bool:
     """Returns True when finished, False when stopped because of the time limit."""
     data0 = fetch_pw(page, tpl, 0)
     _, pag = extract_list_and_pagination(data0)
@@ -429,16 +448,28 @@ def scrape_simple(page, tpl, st: dict, simple: dict) -> bool:
             simple["nums"].append(num_to_int(number))
             simple["prices"].append(int(round(price * 100)))
 
+    if "partial_ok" not in st:  # decided once per build (also for state saved by older versions)
+        st["partial_ok"] = not out.has_files(os.path.join(OUT_DIR, "Simple"))
+        print(f"   Saatlıq yarımçıq yazma: {'bəli (ilk tam yığım)' if st['partial_ok'] else 'xeyr (tam siyahı artıq var)'}", flush=True)
     if st["simple_next"] == 0:
         add(data0)
         st["simple_next"] = 1
+    last_publish = time.time()
     window = WORKERS * 25
     last_ckpt = st["simple_next"]
     while st["simple_next"] < total:
         n = st["simple_next"]
         if time.time() - START > MAX_RUNTIME:
+            if st.get("partial_ok"):
+                publish_partial(simple, out)
             save_state(st, simple)
             return False
+        if st.get("partial_ok") and time.time() - last_publish >= PUBLISH_INTERVAL:
+            t0 = time.time()
+            publish_partial(simple, out)
+            save_state(st, simple)
+            time.sleep(max(0, PAUSE_SEC - (time.time() - t0)))
+            last_publish = time.time()
         pages = list(range(n, min(n + window, total)))
         results = fetch_window(page, tpl, pages)
         for p in pages:
@@ -574,7 +605,7 @@ def main():
 
             if simple_todo:
                 print("\n→ Sadə", flush=True)
-                finished_simple = scrape_simple(page, templates["Sadə"], st, simple)
+                finished_simple = scrape_simple(page, templates["Sadə"], st, simple, out)
                 if finished_simple:
                     st["simple_total"] = st["simple_next"]
                     save_state(st, simple)
