@@ -2,7 +2,7 @@ name: Bakcell Nömrə Skraper
 
 on:
   schedule:
-    - cron: '23 2 * * *'   # every day 06:23 Baku time
+    - cron: '0 0,12 * * *'   # every day 04:00 and 16:00 Baku time (UTC+4)
   workflow_dispatch:
     inputs:
       mode:
